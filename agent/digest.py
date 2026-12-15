@@ -1,14 +1,55 @@
 """Choosing which new projects to post and formatting them as Telegram cards."""
 from __future__ import annotations
 
+import re
 import time
 from html import escape
 
 from .config import Config
 from .freelancer import Project
+from .llm import Summary
+
+# The project is about MetaTrader 4/5, TradingView or Bookmap (by title and description)
+PLATFORM_RE = re.compile(
+    r"meta\s*trader|\bmt\s*[45]\b|\bmql\s*[45]?\b|\.mq[45]\b|\.ex[45]\b|expert\s*advisor|"
+    r"trading\s*view|pine\s*script|pinescript|\bpine\b|\bbook\s*map\b",
+    re.IGNORECASE,
+)
+EA_RE = re.compile(r"\bEAs?\b")  # "EA" only in capitals, so ordinary words do not match
+TRADING_RE = re.compile(r"forex|\bfx\b|broker|stop\s*loss|take\s*profit|\blot\b|xauusd|eurusd|scalp", re.I)
+OTHER_PLATFORM_RE = re.compile(r"ninja\s*trader|ctrader|thinkorswim|multicharts|quantconnect", re.I)
+
+
+def is_platform(p: Project) -> bool:
+    body = f"{p.title}\n{p.description}"
+    if PLATFORM_RE.search(body):
+        return True
+    if EA_RE.search(body) and TRADING_RE.search(body):  # "EA" + trading words, not EA Sports
+        return True
+    # a MetaTrader skill tag without a mention in the text counts unless it is another trading platform
+    return bool(PLATFORM_RE.search(" ".join(p.skills)) and not OTHER_PLATFORM_RE.search(body))
+
+
+def is_low_priority(p: Project, cfg: Config) -> bool:
+    return p.currency_code.upper() in cfg.low_priority_currencies
+
+
+def tier(p: Project, cfg: Config) -> int:
+    """Freelancer does not give the client's country, so the region is guessed by the budget currency:
+    0 - Europe/US/Canada, 1 - others, 2 - low priority."""
+    code = p.currency_code.upper()
+    if code in cfg.high_priority_currencies:
+        return 0
+    return 2 if code in cfg.low_priority_currencies else 1
+
+
+def is_hot(p: Project, cfg: Config) -> bool:
+    return cfg.hot_max_bids > 0 and p.bid_count <= cfg.hot_max_bids
 
 
 def passes_filters(p: Project, cfg: Config) -> bool:
+    if cfg.platform_only and not is_platform(p):
+        return False
     if cfg.project_type in ("fixed", "hourly") and p.type != cfg.project_type:
         return False
     if cfg.max_bids and p.bid_count > cfg.max_bids:
@@ -21,13 +62,17 @@ def passes_filters(p: Project, cfg: Config) -> bool:
 
 
 def select(new: list[Project], cfg: Config, first_run: bool) -> list[Project]:
-    """New projects that pass the filters, fewest bids first (an early bid has the best chance)."""
+    """New projects that pass the filters.
+
+    Order: region by currency, then hot projects (few bids) first: an early bid on a fresh project
+    wins far more often than one among 40+ competitors.
+    """
     items = new
     if first_run:  # on the very first run skip old projects instead of posting hundreds of them
         cutoff = time.time() - cfg.first_run_hours * 3600
         items = [p for p in items if p.time_submitted >= cutoff]
     items = [p for p in items if passes_filters(p, cfg)]
-    items.sort(key=lambda p: (p.bid_count, -p.time_submitted))
+    items.sort(key=lambda p: (tier(p, cfg), not is_hot(p, cfg), p.bid_count, -p.time_submitted))
     return items[: cfg.first_run_max if first_run else cfg.max_per_run]
 
 
@@ -44,10 +89,15 @@ def _short(text: str, limit: int = 350) -> str:
     return text[:limit] + ("…" if len(text) > limit else "")
 
 
-def format_project(p: Project) -> str:
+def format_project(p: Project, summary: Summary | None, cfg: Config) -> str:
     """Card text in Telegram HTML. Everything from the client is escaped: it is untrusted input."""
     kind = "погодинна" if p.type == "hourly" else "фіксована ціна"
-    lines = [f"<b>{escape(p.title)}</b>"]
+    lines = []
+    if is_hot(p, cfg):
+        lines.append(f"🔥 <i>Мало ставок ({p.bid_count}) — гарний шанс</i>")
+    if is_low_priority(p, cfg):
+        lines.append(f"🔻 <i>Низький пріоритет ({escape(p.currency_code)})</i>")
+    lines.append(f"<b>{escape(p.title)}</b>")
     bids = f"📨 {p.bid_count} ставок"
     if p.bid_avg and p.bid_count:
         bids += f" (сер. {escape(p.currency_sign)}{p.bid_avg:,.0f})".replace(",", " ")
@@ -64,6 +114,11 @@ def format_project(p: Project) -> str:
     if p.skills:
         lines.append("🏷 " + escape(", ".join(p.skills[:8])))
 
-    lines += ["", f"📝 {escape(_short(p.description))}", ""]
+    lines.append("")
+    if summary:
+        lines += [f"🇺🇦 {escape(summary.uk)}", "", f"🇬🇧 {escape(summary.en)}"]
+    else:  # the AI did not answer: show the start of the description instead
+        lines.append(f"📝 {escape(_short(p.description))}")
+    lines.append("")
     lines.append(f'🔗 <a href="{escape(p.url)}">Відкрити на Freelancer</a>')
     return "\n".join(lines)

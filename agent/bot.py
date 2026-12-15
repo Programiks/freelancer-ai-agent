@@ -11,13 +11,15 @@ from telegram.ext import Application, CommandHandler, ContextTypes
 
 from . import digest
 from .config import DATA_DIR, Config
-from .freelancer import FreelancerClient, FreelancerError
+from .freelancer import FreelancerClient, FreelancerError, Project
+from .llm import LLM
 from .storage import Storage
 
 log = logging.getLogger(__name__)
 
 HELP = (
-    "Я шукаю нові проєкти на Freelancer.com за вашими скілами і надсилаю їх сюди. "
+    "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com і надсилаю їх сюди "
+    "з коротким резюме українською й англійською. "
     "Кожен проєкт показую один раз.\n\n"
     "/search — шукати зараз · /status — стан агента"
 )
@@ -30,6 +32,7 @@ class Agent:
         self.cfg = cfg
         self.fl = FreelancerClient(cfg.freelancer_token)
         self.db = Storage(DATA_DIR / "agent.db")
+        self.llm = LLM(cfg.gemini_key, cfg.gemini_models)
         self.skills: list[int] = []
         self.last_run = "ще не було"
         self._lock = asyncio.Lock()  # two searches at once would post the same project twice
@@ -37,27 +40,38 @@ class Agent:
     async def load_skills(self) -> None:
         # httpx is synchronous: run it in a thread so the bot keeps answering meanwhile
         me = await asyncio.to_thread(self.fl.get_self)
-        ids = {int(j["id"]) for j in me.get("jobs") or []}
-        self.skills = sorted(ids | set(self.cfg.extra_skill_ids))
-        log.info("Freelancer: %s, skills to search: %d", me.get("username"), len(self.skills))
+        self.skills = sorted(int(j["id"]) for j in me.get("jobs") or [])
+        log.info("Freelancer: %s, profile skills: %d", me.get("username"), len(self.skills))
 
     async def search(self, bot) -> str:
         async with self._lock:
             if not self.skills:
                 await self.load_skills()
-            projects = await asyncio.to_thread(self.fl.active_projects, self.skills, 100)
+            # Separate requests, so the many Python/PHP projects do not push MetaTrader ones out
+            # of the 100 newest results; the platform filter then drops what is not relevant.
+            groups = [g for g in (self.cfg.extra_skill_ids, self.skills, self.cfg.trading_skill_ids) if g]
+            by_id: dict[int, Project] = {}
+            for ids in groups:
+                for p in await asyncio.to_thread(self.fl.active_projects, ids, 100):
+                    by_id[p.id] = p
+            projects = list(by_id.values())
             new = self.db.unseen(projects)
             first_run = self.db.get_meta("initialized") is None
             chosen = digest.select(new, self.cfg, first_run)
+            summaries: dict = {}
+            for i in range(0, len(chosen), 10):  # summaries in batches of 10 projects
+                summaries.update(await asyncio.to_thread(self.llm.summarize, chosen[i : i + 10]))
 
             sent = 0
             for p in chosen:
+                low = digest.is_low_priority(p, self.cfg) and not digest.is_hot(p, self.cfg)
                 try:
                     await bot.send_message(
                         chat_id=self.cfg.telegram_channel,
-                        text=digest.format_project(p),
+                        text=digest.format_project(p, summaries.get(p.id), self.cfg),
                         parse_mode=ParseMode.HTML,
                         disable_web_page_preview=True,
+                        disable_notification=low,  # low-priority projects arrive silently
                     )
                     sent += 1
                 except TelegramError as exc:

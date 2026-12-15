@@ -1,3 +1,5 @@
 httpx>=0.28,<1
 python-dotenv>=1.2
 python-telegram-bot[job-queue]>=22,<23
+google-genai>=3,<4
+pydantic>=2.10

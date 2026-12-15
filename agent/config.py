@@ -35,6 +35,11 @@ class Config:
     telegram_token: str = field(default_factory=lambda: _str("TELEGRAM_BOT_TOKEN"))
     telegram_channel: str = field(default_factory=lambda: _str("TELEGRAM_CHANNEL"))
     owner_id: int = field(default_factory=lambda: _int("TELEGRAM_OWNER_ID", 0))
+    gemini_key: str = field(default_factory=lambda: _str("GEMINI_API_KEY"))
+    # tried in order: when one model runs out of its free quota, the next one is used
+    gemini_models: list[str] = field(
+        default_factory=lambda: _list("GEMINI_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
+    )
     poll_minutes: int = field(default_factory=lambda: _int("POLL_MINUTES", 15))
     max_per_run: int = field(default_factory=lambda: _int("MAX_PER_RUN", 15))
     first_run_hours: float = field(default_factory=lambda: _float("FIRST_RUN_HOURS", 24))
@@ -50,11 +55,31 @@ class Config:
         ]
     )
 
+    # A separate search by Python/Java/trading skills, where Bookmap projects (and MetaTrader ones
+    # without MetaTrader tags) show up
+    trading_skill_ids: list[int] = field(
+        default_factory=lambda: [int(x) for x in _list("TRADING_SKILL_IDS", "13,7,1668,3519,3520,3522")]
+    )
+    # true = only projects about MetaTrader 4/5, TradingView or Bookmap
+    platform_only: bool = field(default_factory=lambda: _str("PLATFORM_ONLY", "true").lower() != "false")
+    # The client's country is not in the API, so the region is guessed by the budget currency
+    high_priority_currencies: list[str] = field(
+        default_factory=lambda: [
+            c.upper() for c in _list("HIGH_PRIORITY_CURRENCIES", "USD,EUR,GBP,CAD,CHF,SEK,NOK,DKK,PLN,CZK")
+        ]
+    )
+    low_priority_currencies: list[str] = field(
+        default_factory=lambda: [c.upper() for c in _list("LOW_PRIORITY_CURRENCIES", "INR")]
+    )
+    # Projects with this many bids or fewer are marked 🔥 and go first
+    hot_max_bids: int = field(default_factory=lambda: _int("HOT_MAX_BIDS", 10))
+
     def missing(self) -> list[str]:
         """Names of required variables that are not set."""
         required = {
             "FREELANCER_TOKEN": self.freelancer_token,
             "TELEGRAM_BOT_TOKEN": self.telegram_token,
             "TELEGRAM_CHANNEL": self.telegram_channel,
+            "GEMINI_API_KEY": self.gemini_key,
         }
         return [name for name, value in required.items() if not value]
