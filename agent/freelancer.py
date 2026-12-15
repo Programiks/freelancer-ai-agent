@@ -1,4 +1,4 @@
-"""Клієнт офіційного Freelancer.com API."""
+"""Client for the official Freelancer.com REST API."""
 from __future__ import annotations
 
 import time
@@ -23,7 +23,7 @@ class Project:
     type: str  # fixed | hourly
     currency_code: str
     currency_sign: str
-    exchange_rate: float  # 1 одиниця валюти = exchange_rate USD
+    exchange_rate: float  # 1 unit of the currency = exchange_rate USD
     budget_min: float | None
     budget_max: float | None
     bid_count: int
@@ -97,7 +97,7 @@ class FreelancerClient:
             resp = self._http.request(method, path, **kwargs)
             data = resp.json()
         except (httpx.HTTPError, ValueError) as exc:
-            raise FreelancerError(f"Freelancer API недоступний: {exc}") from exc
+            raise FreelancerError(f"Freelancer API is unavailable: {exc}") from exc
         if resp.status_code >= 400 or data.get("status") != "success":
             msg = data.get("message") or resp.text[:300]
             code = data.get("error_code") or resp.status_code
@@ -105,7 +105,7 @@ class FreelancerClient:
         return data.get("result") or {}
 
     def get_self(self) -> dict:
-        """Профіль власника токена разом зі скілами (jobs)."""
+        """Profile of the token owner, including skills (jobs)."""
         return self._request("GET", "/users/0.1/self/", params={"jobs": "true"})
 
     def active_projects(self, job_ids: list[int], limit: int = 50, pages: int = 1) -> list[Project]:

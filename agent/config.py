@@ -1,4 +1,4 @@
-"""Налаштування з файлу .env."""
+"""Settings loaded from the local .env file."""
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,7 +36,8 @@ class Config:
     min_budget_usd: float = field(default_factory=lambda: _float("MIN_BUDGET_USD", 0))
     max_bids: int = field(default_factory=lambda: _int("MAX_BIDS", 0))
     project_type: str = field(default_factory=lambda: _str("PROJECT_TYPE").lower())
-    # Пошук іде за скілами з профілю ПЛЮС ці ID (MetaTrader, MT4, MT5, MQL4, MQL5, Pine Script, TradingView)
+    # Search uses the skills from the Freelancer profile PLUS these skill IDs
+    # (MetaTrader, MT4, MT5, MQL4, MQL5, Pine Script, TradingView by default)
     extra_skill_ids: list[int] = field(
         default_factory=lambda: [
             int(x) for x in _list("EXTRA_SKILL_IDS", "148,2323,2623,1824,3111,1384,3521")
@@ -44,7 +45,7 @@ class Config:
     )
 
     def missing(self) -> list[str]:
-        """Назви обов'язкових змінних, які не заповнені."""
+        """Names of required variables that are not set."""
         required = {
             "FREELANCER_TOKEN": self.freelancer_token,
         }
