@@ -1,62 +1,98 @@
 """Agent entry point.
 
-    python main.py --check  - verify the token and list profile skills
-    python main.py          - list new projects matching the skills (each one only once)
+    python main.py          - start the Telegram bot (runs until you close the window)
+    python main.py --check  - verify the tokens without posting anything
+    python main.py --ids    - show chat IDs and your Telegram ID (to fill in .env)
 """
 import argparse
+import asyncio
+import logging
 import sys
+from logging.handlers import RotatingFileHandler
 
 from agent.config import DATA_DIR, Config
-from agent.freelancer import FreelancerClient, FreelancerError
-from agent.storage import Storage
 
 
-def skill_ids(fl: FreelancerClient, cfg: Config) -> list[int]:
-    """Skills from the profile plus extra skill IDs from .env."""
-    me = fl.get_self()
-    ids = {int(j["id"]) for j in me.get("jobs") or []}
-    return sorted(ids | set(cfg.extra_skill_ids))
-
-
-def check(fl: FreelancerClient) -> None:
-    me = fl.get_self()
-    jobs = me.get("jobs") or []
-    print(f"OK: @{me.get('username')}, profile skills: {len(jobs)}")
-    for j in jobs:
-        print(f"   {j['id']:>5}  {j.get('name')}")
-
-
-def search(fl: FreelancerClient, cfg: Config, db: Storage) -> None:
-    projects = fl.active_projects(skill_ids(fl, cfg))
-    new = db.unseen(projects)  # skip projects shown before
-    print(f"Found {len(projects)}, new: {len(new)}\n")
-    for p in new:
-        if cfg.project_type and p.type != cfg.project_type:
-            continue
-        if cfg.max_bids and p.bid_count > cfg.max_bids:
-            continue
-        if cfg.min_budget_usd and (p.budget_max_usd or 0) < cfg.min_budget_usd:
-            continue
-        print(f"{p.title}\n   {p.budget_text()} · bids: {p.bid_count}\n   {p.url}\n")
-    db.mark_seen(new)  # remember them: next run will not show them again
-
-
-def main() -> None:
+def setup_logging() -> None:
     for stream in (sys.stdout, sys.stderr):  # the Windows console can't print emoji and ₹ by default
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
+    DATA_DIR.mkdir(exist_ok=True)
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+        handlers=[
+            logging.StreamHandler(sys.stdout),
+            RotatingFileHandler(DATA_DIR / "agent.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"),
+        ],
+    )
+    for noisy in ("httpx", "telegram", "apscheduler"):  # keep the log readable
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+
+
+async def check(cfg: Config) -> None:
+    from telegram import Bot
+
+    from agent.freelancer import FreelancerClient
+
+    me = FreelancerClient(cfg.freelancer_token).get_self()
+    print(f"Freelancer OK: @{me.get('username')}, profile skills: {len(me.get('jobs') or [])}")
+    async with Bot(cfg.telegram_token) as bot:
+        bot_me = await bot.get_me()
+        chat = await bot.get_chat(cfg.telegram_channel)
+    print(f"Telegram OK: bot @{bot_me.username}, posts go to \"{chat.title}\"")
+
+
+async def show_ids(cfg: Config) -> None:
+    """Lists chats the bot was added to and people who wrote to it, with their IDs."""
+    from telegram import Bot
+
+    async with Bot(cfg.telegram_token) as bot:
+        updates = await bot.get_updates(timeout=0, allowed_updates=["message", "my_chat_member", "channel_post"])
+    chats: dict[int, str] = {}
+    people: dict[int, str] = {}
+    for u in updates:
+        if u.my_chat_member:
+            chats[u.my_chat_member.chat.id] = u.my_chat_member.chat.title or ""
+        if u.channel_post:
+            chats[u.channel_post.chat.id] = u.channel_post.chat.title or ""
+        if u.message and u.message.chat.type == "private":
+            people[u.message.from_user.id] = u.message.from_user.full_name
+        elif u.message:
+            chats[u.message.chat.id] = u.message.chat.title or ""
+    print("Chats (put the ID into TELEGRAM_CHANNEL):")
+    for cid, title in chats.items():
+        print(f"   {cid}   {title}")
+    print("People (put your ID into TELEGRAM_OWNER_ID):")
+    for uid, name in people.items():
+        print(f"   {uid}   {name}")
+    if not chats and not people:
+        print("   nothing yet: write to the bot and post something in the channel, then run again")
+
+
+def main() -> None:
     parser = argparse.ArgumentParser(description="Freelancer AI agent")
-    parser.add_argument("--check", action="store_true", help="verify the token and list profile skills")
+    parser.add_argument("--check", action="store_true", help="verify the tokens without posting anything")
+    parser.add_argument("--ids", action="store_true", help="show chat IDs and your Telegram ID")
     args = parser.parse_args()
 
+    setup_logging()
     cfg = Config()
+    if args.ids:
+        if not cfg.telegram_token:
+            sys.exit("Please set TELEGRAM_BOT_TOKEN in .env first")
+        asyncio.run(show_ids(cfg))
+        return
     if missing := cfg.missing():
         sys.exit("Please set in .env: " + ", ".join(missing))
-    fl = FreelancerClient(cfg.freelancer_token)
-    try:
-        check(fl) if args.check else search(fl, cfg, Storage(DATA_DIR / "agent.db"))
-    except FreelancerError as exc:
-        sys.exit(f"Error: {exc}")
+    if args.check:
+        asyncio.run(check(cfg))
+        return
+
+    from agent.bot import build_app
+
+    logging.getLogger(__name__).info("Agent started, searching every %d min", cfg.poll_minutes)
+    build_app(cfg).run_polling(allowed_updates=["message"])
 
 
 if __name__ == "__main__":

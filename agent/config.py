@@ -32,7 +32,13 @@ def _list(name: str, default: str) -> list[str]:
 @dataclass(frozen=True)
 class Config:
     freelancer_token: str = field(default_factory=lambda: _str("FREELANCER_TOKEN"))
+    telegram_token: str = field(default_factory=lambda: _str("TELEGRAM_BOT_TOKEN"))
+    telegram_channel: str = field(default_factory=lambda: _str("TELEGRAM_CHANNEL"))
+    owner_id: int = field(default_factory=lambda: _int("TELEGRAM_OWNER_ID", 0))
     poll_minutes: int = field(default_factory=lambda: _int("POLL_MINUTES", 15))
+    max_per_run: int = field(default_factory=lambda: _int("MAX_PER_RUN", 15))
+    first_run_hours: float = field(default_factory=lambda: _float("FIRST_RUN_HOURS", 24))
+    first_run_max: int = field(default_factory=lambda: _int("FIRST_RUN_MAX", 20))
     min_budget_usd: float = field(default_factory=lambda: _float("MIN_BUDGET_USD", 0))
     max_bids: int = field(default_factory=lambda: _int("MAX_BIDS", 0))
     project_type: str = field(default_factory=lambda: _str("PROJECT_TYPE").lower())
@@ -48,5 +54,7 @@ class Config:
         """Names of required variables that are not set."""
         required = {
             "FREELANCER_TOKEN": self.freelancer_token,
+            "TELEGRAM_BOT_TOKEN": self.telegram_token,
+            "TELEGRAM_CHANNEL": self.telegram_channel,
         }
         return [name for name, value in required.items() if not value]
