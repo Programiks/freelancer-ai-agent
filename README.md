@@ -22,7 +22,12 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
   own style (learned from my past winning bids in `examples/`) with a suggested price and delivery time.
   I can edit the text, change the amount, or ask for a rewrite ("shorter, mention MT5").
   **The bid is placed only when I press "✅ Надіслати ставку"**; a second press cannot place a second bid.
-- **Tabs in a Telegram group with topics**: 🆕 New · 💼 Bids · ⭐ Bookmarks · ❌ Rejected.
+- **Discuss a project with the AI**: "💬 Обговорити" moves the card to the Discussion tab, where every
+  message is a question about that project: is it worth bidding, what to charge, what to ask the client,
+  how to build it. The model is stateless, so each request carries the whole story: my profile, the project
+  and the conversation so far (kept in SQLite, so a restart does not lose it). What was agreed goes into
+  the bid draft. "🏁 Завершити" ends it: bookmark, reject or back to New.
+- **Tabs in a Telegram group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected.
   A card moves between tabs with its buttons; "💼 Ставка" moves the project to Bids and gives a link
   that jumps there (a bot cannot switch your tab itself). Rejected cards are deleted after a few days:
   Telegram does not let bots delete messages older than 48 hours, so the agent deletes and re-creates
@@ -42,9 +47,9 @@ Freelancer API ──> filter & sort ──> Gemini summaries ──> Telegram c
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object |
 | `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, service values |
 | `agent/digest.py` | Filters, priorities and the HTML card |
-| `agent/llm.py` | AI summaries and bid drafts: structured output, model fallback |
+| `agent/llm.py` | AI summaries, bid drafts and project discussion: structured output, model fallback |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
-| `agent/bot.py` | Telegram bot: tabs, card buttons, bid drafts, scheduled search and cleanup, owner commands |
+| `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |
 | `agent/config.py` | All settings from `.env` |
 
 ## Setup

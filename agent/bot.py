@@ -1,9 +1,12 @@
 """Telegram bot: posts new projects as cards and places bids only after the owner confirms.
 
 Main mode is a group with topics (tabs):
-    🆕 Нові · 💼 Ставки · ⭐ Закладки · ❌ Відхилені
+    🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені
 A card moves between tabs with its buttons. A plain channel or a group without topics also works:
 then everything goes into one stream and only the buttons change.
+
+Discussion: "💬 Обговорити" -> the card moves to "💬 Обговорення" and every message there is a question
+to the AI about that project (one project at a time) -> "🏁 Завершити" -> bookmark / reject / back to new.
 
 Bid flow: "💼 Ставка" -> the card moves to "💼 Ставки" -> the AI writes a draft -> the owner edits it
 -> "✅ Надіслати ставку" -> the bid is placed on Freelancer. Nothing is sent without that button.
@@ -12,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
@@ -32,6 +36,7 @@ log = logging.getLogger(__name__)
 
 TOPICS = {  # key -> tab name
     "new": "🆕 Нові",
+    "talk": "💬 Обговорення",
     "bids": "💼 Ставки",
     "bookmarks": "⭐ Закладки",
     "rejected": "❌ Відхилені",
@@ -39,8 +44,9 @@ TOPICS = {  # key -> tab name
 HELP = (
     "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
     "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
-    "Вкладки: 🆕 Нові · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі через кілька днів).\n"
-    "Кнопки під карткою: 💼 Ставка · ⭐ Закладка · ❌ Відхилити.\n"
+    "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі).\n"
+    "Кнопки під карткою: 💼 Ставка · 💬 Обговорити · ⭐ Закладка · ❌ Відхилити.\n"
+    "В обговоренні просто пишіть питання: чи варто брати, скільки просити, що спитати в клієнта.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
     "/search — шукати зараз · /status — стан агента · /stop — скасувати очікування правки"
 )
@@ -57,6 +63,8 @@ def card_keyboard(pid: int, place: str = "new") -> InlineKeyboardMarkup | None:
     """The buttons depend on the tab the card is in."""
     if place == "bids":  # all actions are under the draft there
         return None
+    if place == "talk":
+        return talk_keyboard(pid)
     if place == "rejected":
         return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Повернути", callback_data=f"unrej:{pid}")]])
     second = (
@@ -66,9 +74,31 @@ def card_keyboard(pid: int, place: str = "new") -> InlineKeyboardMarkup | None:
     )
     return InlineKeyboardMarkup(
         [
-            [InlineKeyboardButton("💼 Ставка", callback_data=f"bid:{pid}")],
+            [
+                InlineKeyboardButton("💼 Ставка", callback_data=f"bid:{pid}"),
+                InlineKeyboardButton("💬 Обговорити", callback_data=f"talk:{pid}"),
+            ],
             [second, InlineKeyboardButton("❌ Відхилити", callback_data=f"rej:{pid}")],
         ]
+    )
+
+
+def talk_keyboard(pid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("💼 Ставка", callback_data=f"bid:{pid}"),
+            InlineKeyboardButton("🏁 Завершити обговорення", callback_data=f"end:{pid}"),
+        ]]
+    )
+
+
+def verdict_keyboard(pid: int) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("⭐ У закладки", callback_data=f"endfav:{pid}"),
+            InlineKeyboardButton("❌ Відхилити", callback_data=f"endrej:{pid}"),
+            InlineKeyboardButton("🆕 Назад у нові", callback_data=f"endnew:{pid}"),
+        ]]
     )
 
 
@@ -153,6 +183,14 @@ class Agent:
                 raise
             return await self._send(bot, await self.topic(bot, key, recreate=True), text, **kw)
 
+    async def say(self, bot, key: str, chat_id: int, thread: int | None, text: str, **kw) -> Message:
+        """With tabs: into tab `key`. Without tabs: right where the owner pressed or wrote."""
+        if self.forum:
+            return await self.send_to_tab(bot, key, text, **kw)
+        return await bot.send_message(
+            chat_id, text[:MAX_TG], message_thread_id=thread, disable_web_page_preview=True, **kw
+        )
+
     async def _send(self, bot, thread: int | None, text: str, **kw) -> Message:
         return await bot.send_message(
             self.hub_id, text[:MAX_TG], message_thread_id=thread, disable_web_page_preview=True, **kw
@@ -222,6 +260,59 @@ class Agent:
         log.info("Rejected tab: %d old cards removed", len(old))
         return len(old)
 
+    # ---------- discussion ----------
+    def active_talk(self) -> int | None:
+        """The project being discussed now (one at a time, so it is always clear what a message is about)."""
+        value = self.db.get_meta("active_talk")
+        return int(value) if value else None
+
+    def set_active_talk(self, pid: int | None) -> None:
+        self.db.set_meta("active_talk", str(pid) if pid else "")
+
+    def talk_history(self, pid: int) -> list[list[str]]:
+        """[[role, text], ...] kept in the database, so a restart does not wipe the conversation."""
+        return json.loads(self.db.get_meta(f"talk:{pid}") or "[]")
+
+    async def start_talk(self, bot, card: Message, pid: int) -> str | None:
+        """Returns a warning if the discussion cannot start."""
+        active = self.active_talk()
+        if active == pid:
+            return "Цей проєкт уже обговорюємо."
+        if active:
+            other = await self.project(active)
+            return f"Уже обговорюємо «{other.title[:80]}». Спочатку завершіть його кнопкою 🏁."
+        self.set_active_talk(pid)
+        await self.move_card(bot, card, pid, "talk")
+        await self.say(
+            bot, "talk", card.chat_id, _thread(card),
+            "💬 Питайте що завгодно: чи варто брати, скільки просити, що спитати в клієнта, як реалізувати.\n"
+            + ("Просто пишіть у цій вкладці." if self.forum else "Просто пишіть сюди, поки не натиснете 🏁."),
+        )
+        return None
+
+    async def discuss(self, bot, pid: int, chat_id: int, thread: int | None, text: str) -> None:
+        p = await self.project(pid)
+        history = self.talk_history(pid)
+        await bot.send_chat_action(chat_id, "typing", message_thread_id=thread)
+        answer = await asyncio.to_thread(self.llm.chat, p, history, text)
+        history += [["me", text], ["ai", answer]]
+        self.db.set_meta(f"talk:{pid}", json.dumps(history[-30:], ensure_ascii=False))
+        await self.say(bot, "talk", chat_id, thread, answer, reply_markup=talk_keyboard(pid))
+
+    async def end_talk(self, bot, pid: int, place: str) -> None:
+        """Close the discussion and put the card into `place` (bookmarks / rejected / new)."""
+        self.set_active_talk(None)
+        self.db.set_meta(f"talk:{pid}", "")
+        mid = self.db.get_message_id(pid)
+        if self.forum:
+            if mid:
+                with contextlib.suppress(TelegramError):
+                    await bot.delete_message(self.hub_id, mid)
+            await self.post_card(bot, pid, place, notify=False)
+        elif mid:  # one stream: the card stays, only its buttons change
+            with contextlib.suppress(TelegramError):
+                await bot.edit_message_reply_markup(self.hub_id, mid, reply_markup=card_keyboard(pid, place))
+
     # ---------- search ----------
     async def search(self, bot) -> str:
         async with self._lock:
@@ -267,6 +358,11 @@ class Agent:
 
     async def make_draft(self, pid: int, extra: str = "") -> None:
         p = await self.project(pid)
+        history = self.talk_history(pid)
+        if history:  # what we agreed in the discussion goes into the draft
+            extra = (extra + "\n\n" if extra else "") + "Take into account our discussion of this project:\n" + "\n".join(
+                f"{'FREELANCER' if role == 'me' else 'ASSISTANT'}: {text}" for role, text in history[-8:]
+            )
         draft = await asyncio.to_thread(self.llm.draft_bid, p, self.cfg.default_bid_period, extra)
         self.db.save_draft(p.id, draft.amount, draft.period_days, draft.text, draft.note_uk)
 
@@ -276,12 +372,10 @@ class Agent:
 
     async def show_draft(self, bot, pid: int, chat_id: int, thread: int | None) -> None:
         """In tab mode the draft always goes to "💼 Ставки"."""
-        kw = dict(parse_mode=ParseMode.HTML, reply_markup=draft_keyboard(pid))
-        text = await self.draft_text(pid)
-        if self.forum:
-            await self.send_to_tab(bot, "bids", text, **kw)
-        else:
-            await bot.send_message(chat_id, text, message_thread_id=thread, disable_web_page_preview=True, **kw)
+        await self.say(
+            bot, "bids", chat_id, thread, await self.draft_text(pid),
+            parse_mode=ParseMode.HTML, reply_markup=draft_keyboard(pid),
+        )
 
     async def place_bid(self, pid: int) -> str:
         d = self.db.get_draft(pid)
@@ -297,6 +391,7 @@ class Agent:
     async def after_bid_sent(self, bot, pid: int) -> None:
         """The bid is placed: the project lives only in "💼 Ставки", its card elsewhere is removed."""
         self.db.set_status(pid, "bid")
+        self.db.set_meta(f"talk:{pid}", "")  # the discussion has done its job
         if not self.forum or self.db.get_meta(f"place:{pid}") == "bids":
             return
         mid = self.db.get_message_id(pid)
@@ -390,7 +485,9 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     query = update.callback_query
-    m = re.fullmatch(r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav):(\d+)", query.data or "")
+    m = re.fullmatch(
+        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew):(\d+)", query.data or ""
+    )
     if not m:
         await query.answer()
         return
@@ -407,13 +504,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if d and d["status"] == "sent":
                 await query.answer("На цей проєкт ставку вже подано.", show_alert=True)
                 return
+            from_talk = agent.active_talk() == pid
+            if from_talk:  # the discussion ends, but what was said goes into the draft
+                agent.set_active_talk(None)
             bids_thread = await agent.topic(bot, "bids")
             if agent.forum and thread != bids_thread:
                 # a bid has started: from any tab the project moves to "💼 Ставки"
                 await query.answer("Переношу у «💼 Ставки»…")
+                old_card = agent.db.get_message_id(pid)  # the button may be under an AI answer, not the card
                 card = await agent.post_card(bot, pid, "bids", notify=False)
-                with contextlib.suppress(TelegramError):
-                    await msg.delete()
+                if old_card:
+                    with contextlib.suppress(TelegramError):
+                        await bot.delete_message(chat_id, old_card)
                 # the bot cannot switch your tab, so it gives a button that opens the project there
                 note = await bot.send_message(
                     chat_id, "💼 Проєкт у вкладці «Ставки», там готується чернетка.",
@@ -421,7 +523,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
                         "➡️ Перейти до ставки", url=agent.message_link(card.message_id, bids_thread))]]),
                 )
-                context.job_queue.run_once(_delete_later, 120, data=(chat_id, note.message_id))  # no clutter
+                if not from_talk:  # in New/Bookmarks the hint disappears by itself; in the discussion it stays
+                    context.job_queue.run_once(_delete_later, 120, data=(chat_id, note.message_id))
             else:
                 await query.answer("Готую чернетку…")
             await bot.send_chat_action(chat_id, "typing", message_thread_id=bids_thread or thread)
@@ -470,6 +573,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.answer("Повернуто в «🆕 Нові»")
             await agent.move_card(bot, msg, pid, "new")
 
+        elif action == "talk":
+            warning = await agent.start_talk(bot, msg, pid)
+            if warning:
+                await query.answer(warning, show_alert=True)
+            else:
+                await query.answer("Проєкт у вкладці «💬 Обговорення»" if agent.forum else "Обговорюємо")
+
+        elif action == "end":
+            await query.answer()
+            p = await agent.project(pid)
+            await bot.send_message(
+                chat_id, f"🏁 Завершуємо обговорення «{escape(p.title)}». Яке рішення?",
+                message_thread_id=thread, parse_mode=ParseMode.HTML, reply_markup=verdict_keyboard(pid),
+            )
+
+        elif action in ("endfav", "endrej", "endnew"):
+            place = {"endfav": "bookmarks", "endrej": "rejected", "endnew": "new"}[action]
+            agent.db.set_status(pid, {"bookmarks": "bookmarked", "rejected": "rejected", "new": ""}[place])
+            await query.answer("Готово")
+            await agent.end_talk(bot, pid, place)
+            await query.edit_message_text(f"🏁 Обговорення завершено → {TOPICS[place]}. Можна брати наступний проєкт.")
+
         elif action == "fav":
             agent.db.set_status(pid, "bookmarked")
             await query.answer("⭐ Додано в закладки")
@@ -484,14 +609,24 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Plain messages are used only as the answer to an edit button; everything else is ignored."""
+    """A plain message is either the answer to an edit button, or a question in the discussion.
+    Anything else (your own notes in other tabs) is ignored."""
     agent = _agent(context)
-    if not _is_owner(agent, update) or agent.pending is None:
+    if not _is_owner(agent, update):
         return
     msg = update.effective_message
+    thread, text = _thread(msg), msg.text.strip()
     try:
-        await agent.apply_pending(context.bot, msg.chat_id, _thread(msg), msg.text.strip())
-    except RuntimeError as exc:
+        if agent.pending is not None:
+            await agent.apply_pending(context.bot, msg.chat_id, thread, text)
+            return
+        pid = agent.active_talk()
+        if pid is None:
+            return
+        if agent.forum and thread != await agent.topic(context.bot, "talk"):
+            return  # with tabs, only messages in "💬 Обговорення" are questions
+        await agent.discuss(context.bot, pid, msg.chat_id, thread, text)
+    except RuntimeError as exc:  # the AI did not answer
         await msg.reply_text(f"❌ {exc}")
 
 
