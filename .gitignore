@@ -9,6 +9,11 @@ data/
 *.db
 *.lock
 
+# Personal bid materials stay local; only the README and *.example.md are public
+examples/*
+!examples/README.md
+!examples/*.example.md
+
 # Python
 .venv/
 venv/

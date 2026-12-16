@@ -129,6 +129,21 @@ class FreelancerClient:
                 break
         return out
 
+    def place_bid(self, project_id: int, bidder_id: int, amount: float, period: int, description: str) -> dict:
+        """Places a real bid. The bot calls it only after the owner presses "Send"."""
+        return self._request(
+            "POST",
+            "/projects/0.1/bids/",
+            json={
+                "project_id": project_id,
+                "bidder_id": bidder_id,
+                "amount": amount,
+                "period": period,
+                "milestone_percentage": 100,
+                "description": description,
+            },
+        )
+
     def get_project(self, project_id: int) -> Project:
         result = self._request(
             "GET",

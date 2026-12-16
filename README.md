@@ -18,7 +18,11 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 - **Smart filtering and ordering**: only MetaTrader / TradingView / Bookmap projects,
   🔥 projects with few bids first (an early bid wins far more often),
   region priority by budget currency, low-priority projects arrive silently.
-- **Owner-only control**: `/search`, `/status`.
+- **Bid drafts with human-in-the-loop**: "💼 Ставка" under a card makes the AI write a proposal in my
+  own style (learned from my past winning bids in `examples/`) with a suggested price and delivery time.
+  I can edit the text, change the amount, or ask for a rewrite ("shorter, mention MT5").
+  **The bid is placed only when I press "✅ Надіслати ставку"**; a second press cannot place a second bid.
+- **Owner-only control**: `/search`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 ## How it works
 
@@ -31,10 +35,11 @@ Freelancer API ──> filter & sort ──> Gemini summaries ──> Telegram c
 | File | Role |
 |---|---|
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object |
-| `agent/storage.py` | SQLite: seen projects and service values |
+| `agent/storage.py` | SQLite: seen projects, bid drafts and service values |
 | `agent/digest.py` | Filters, priorities and the HTML card |
-| `agent/llm.py` | AI summaries with structured output and model fallback |
-| `agent/bot.py` | Telegram bot: scheduled search, owner commands |
+| `agent/llm.py` | AI summaries and bid drafts: structured output, model fallback |
+| `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
+| `agent/bot.py` | Telegram bot: scheduled search, bid draft buttons, owner commands |
 | `agent/config.py` | All settings from `.env` |
 
 ## Setup
@@ -48,10 +53,14 @@ copy .env.example .env        # then fill in your tokens
 
 You need:
 - a Freelancer.com personal access token: https://accounts.freelancer.com/settings/develop
-- a Telegram bot token from @BotFather, added to your channel or group
+- a Telegram bot token from @BotFather, added to a group (a group, not a channel: in a channel the bot
+  cannot tell who wrote a message, so text edits of drafts would not work)
 - a free Gemini API key: https://aistudio.google.com/apikey
 
 Tokens are kept only in the local `.env` file, which is never committed.
+
+For bid drafts, put `about_me.md` and a few of your past proposals (`bid_01.md`, ...) into `examples/`,
+following `examples/*.example.md`. Your own files are git-ignored.
 
 ## Run
 

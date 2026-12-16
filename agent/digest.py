@@ -122,3 +122,23 @@ def format_project(p: Project, summary: Summary | None, cfg: Config) -> str:
     lines.append("")
     lines.append(f'🔗 <a href="{escape(p.url)}">Відкрити на Freelancer</a>')
     return "\n".join(lines)
+
+
+def format_draft(p: Project, amount: float, period: int, text: str, note: str, status: str) -> str:
+    head = {
+        "draft": "✍️ <b>Чернетка ставки</b>",
+        "sent": "✅ <b>Ставку подано</b>",
+        "cancelled": "🚫 <b>Ставку скасовано</b>",
+    }.get(status, "✍️ <b>Чернетка ставки</b>")
+    lines = [
+        head,
+        f'<a href="{escape(p.url)}">{escape(p.title)}</a>',
+        f"💰 Бюджет клієнта: {escape(p.budget_text())} · 📨 {p.bid_count} ставок",
+        f"📌 Ваша ставка: <b>{escape(p.currency_sign)}{amount:g} {escape(p.currency_code)}</b>"
+        + (" за годину" if p.type == "hourly" else "")
+        + f" · строк <b>{period} дн.</b>",
+    ]
+    if note and status == "draft":
+        lines.append(f"💡 <i>{escape(note)}</i>")
+    lines += ["", escape(text)]
+    return "\n".join(lines)

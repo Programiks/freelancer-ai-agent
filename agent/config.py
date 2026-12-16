@@ -7,6 +7,7 @@ from dotenv import load_dotenv
 
 ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = ROOT / "data"
+EXAMPLES_DIR = ROOT / "examples"  # about me + example proposals for bid drafts
 
 load_dotenv(ROOT / ".env")
 
@@ -55,6 +56,8 @@ class Config:
         ]
     )
 
+    # Delivery days for a bid draft when the project does not say (the AI may suggest another)
+    default_bid_period: int = field(default_factory=lambda: _int("DEFAULT_BID_PERIOD_DAYS", 7))
     # A separate search by Python/Java/trading skills, where Bookmap projects (and MetaTrader ones
     # without MetaTrader tags) show up
     trading_skill_ids: list[int] = field(

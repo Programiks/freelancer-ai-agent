@@ -92,7 +92,7 @@ def main() -> None:
     from agent.bot import build_app
 
     logging.getLogger(__name__).info("Agent started, searching every %d min", cfg.poll_minutes)
-    build_app(cfg).run_polling(allowed_updates=["message"])
+    build_app(cfg).run_polling(allowed_updates=["message", "callback_query"])
 
 
 if __name__ == "__main__":
