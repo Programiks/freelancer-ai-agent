@@ -83,7 +83,8 @@ Only one copy runs at a time. The log is in `data/agent.log`.
 - **Guardrails**: the AI has no tool to bid or message clients; settings changes are validated against a typed
   whitelist and wait for a ✅ button; a second press cannot send twice.
 - **AI providers behind one interface**: Claude (via `claude -p`, no tools, empty folder) with Google Gemini
-  as the fallback; structured output validated by pydantic. Voice is recognized locally with
+  as the fallback; if the main one stops answering, the agent says so in Telegram, retries it every 5 minutes
+  and reports when it is back. Structured output is validated by pydantic. Voice is recognized locally with
   [faster-whisper](https://github.com/SYSTRAN/faster-whisper), Gemini as the fallback.
 - **Official APIs only**: Freelancer REST API and Telegram Bot API. SQLite keeps state, so a restart loses nothing.
 

@@ -884,6 +884,10 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_owner(agent, update) or not (route := await _route(agent, context.bot, msg)):
         return
     media = msg.voice or msg.audio
+    if msg.voice and (msg.voice.duration or 0) < 2:
+        # on a near-empty recording speech recognition may "hear" a plausible phrase that was never said
+        await msg.reply_text("🎙 Голосове надто коротке, повторіть, будь ласка.")
+        return
     try:
         await context.bot.send_chat_action(msg.chat_id, "typing", message_thread_id=_thread(msg))
         data = bytes(await (await media.get_file()).download_as_bytearray())
@@ -941,6 +945,17 @@ async def scheduled_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("Rejected tab cleanup failed: %s", exc)
 
 
+async def scheduled_notices(context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Notices from the AI layer (the main AI is down / is back) go to the "🤖 Агент" tab."""
+    agent = _agent(context)
+    while agent.llm.notices:
+        text = agent.llm.notices.pop(0)
+        try:
+            await agent.send_to_tab(context.bot, "agent", text)
+        except TelegramError as exc:
+            log.error("Notice not sent: %s", exc)
+
+
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Any unexpected error in a handler goes to the log with its traceback; the bot keeps running."""
     log.exception("Unhandled error", exc_info=context.error)
@@ -970,4 +985,5 @@ def build_app(cfg: Config) -> Application:
     app.job_queue.run_repeating(scheduled_stats, interval=600, first=30)  # every 10 minutes
     app.job_queue.run_repeating(scheduled_chats, interval=120, first=20)  # client messages: every 2 minutes
     app.job_queue.run_repeating(scheduled_chats_cleanup, interval=3600, first=120)
+    app.job_queue.run_repeating(scheduled_notices, interval=20, first=15)
     return app

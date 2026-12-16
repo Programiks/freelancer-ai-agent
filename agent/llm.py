@@ -22,6 +22,7 @@ from .config import DATA_DIR, EXAMPLES_DIR
 from .freelancer import Project
 
 log = logging.getLogger(__name__)
+RETRY_MINUTES = 5  # how often a provider that stopped answering is tried again
 
 MAX_DESCRIPTION_CHARS = 3000  # long posts are cut: the summary needs the gist, and tokens cost limits
 MAX_EXAMPLES_CHARS = 20000
@@ -188,12 +189,19 @@ class ClaudeCLI:
 
     name = "Claude"
 
-    def __init__(self, exe: str, model: str, fast_model: str, timeout: int = 180):
+    def __init__(self, exe: str | None, model: str, fast_model: str, timeout: int = 180, configured: str = ""):
         self.exe, self.model, self.fast_model, self.timeout = exe, model, fast_model, timeout
+        self.configured = configured  # the path from .env; empty = find it
         self.workdir = DATA_DIR / "claude"  # an empty folder: Claude must not see the project files
         self.workdir.mkdir(parents=True, exist_ok=True)
 
     def generate(self, system: str, prompt: str, schema, temperature: float, fast: bool):
+        # the Claude app updates itself and deletes the old copy of claude.exe: then find the new one
+        if not self.exe or not Path(self.exe).exists():
+            self.exe = find_claude_cli(self.configured)
+            if not self.exe:
+                raise RuntimeError("Claude Code not found")
+            log.info("Claude Code: %s", self.exe)
         model = self.fast_model if fast else self.model  # a quicker model for the conversation
         cmd = [
             self.exe, "-p", "--model", model, "--output-format", "json",
@@ -242,10 +250,9 @@ def make_llm(cfg) -> "LLM":
     providers: list[Provider] = []
     if cfg.use_claude:
         exe = find_claude_cli(cfg.claude_cli)
-        if exe:
-            providers.append(ClaudeCLI(exe, cfg.claude_model, cfg.claude_fast_model))
-        else:
-            log.warning("Claude Code not found: working on Gemini only")
+        if not exe:
+            log.warning("Claude Code not found yet: working on Gemini, will keep looking for Claude")
+        providers.append(ClaudeCLI(exe, cfg.claude_model, cfg.claude_fast_model, configured=cfg.claude_cli))
     if cfg.gemini_key:
         providers.append(GeminiProvider(cfg.gemini_key, cfg.gemini_models))
     whisper = None
@@ -266,6 +273,8 @@ class LLM:
         self.providers = providers
         self.whisper = whisper
         self.wishes: list[str] = []  # the owner's standing preferences from the "🤖 Агент" tab
+        self.retry_at: dict[str, float] = {}  # a failed provider is skipped until then (it was "down")
+        self.notices: list[str] = []  # messages for the owner; the bot posts them to the "🤖 Агент" tab
 
     def _wishes_block(self) -> str:
         if not self.wishes:
@@ -279,12 +288,26 @@ class LLM:
     def _generate(self, system: str, prompt: str, schema, temperature: float = 0.4, fast: bool = False):
         """schema = a pydantic model -> a validated object; schema = None -> plain text."""
         problems = []
-        for provider in self.providers:
+        for i, provider in enumerate(self.providers):
+            down = provider.name in self.retry_at
+            if down and time.time() < self.retry_at[provider.name] and i < len(self.providers) - 1:
+                continue  # a provider that is down is retried once in RETRY_MINUTES, not on every request
             try:
-                return provider.generate(system, prompt, schema, temperature, fast)
+                result = provider.generate(system, prompt, schema, temperature, fast)
+                if down:
+                    del self.retry_at[provider.name]
+                    self.notices.append(f"✅ {provider.name} знову працює.")
+                return result
             except Exception as exc:  # noqa: BLE001 - whatever went wrong, the next provider gets a chance
                 log.warning("%s did not answer (%s), trying the next one", provider.name, exc)
                 problems.append(f"{provider.name}: {exc}")
+                self.retry_at[provider.name] = time.time() + RETRY_MINUTES * 60
+                if not down and i < len(self.providers) - 1:
+                    self.notices.append(
+                        f"⚠️ {provider.name} не відповідає ({str(exc)[:150]}). Працюю на "
+                        f"{self.providers[i + 1].name}: відповіді можуть бути повільнішими. "
+                        f"Пробую повернути {provider.name} кожні {RETRY_MINUTES} хв і напишу, коли вийде."
+                    )
         raise RuntimeError("No AI answered. " + "; ".join(problems) if problems else "No AI is configured")
 
     def transcribe(self, audio: bytes, mime_type: str = "audio/ogg") -> str:
