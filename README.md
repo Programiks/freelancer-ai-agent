@@ -23,6 +23,10 @@ in your style and helps you talk to clients, all from a Telegram group.
 
 Telegram tabs: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics · 🤖 Agent · 📨 Clients.
 
+| A new project | A bid draft, waiting for ✅ | The 🤖 Agent tab |
+|:---:|:---:|:---:|
+| <img src="docs/screenshots/card.png" width="260" alt="Project card with an AI summary"> | <img src="docs/screenshots/draft.png" width="260" alt="Bid draft with buttons"> | <img src="docs/screenshots/agent.png" width="260" alt="The agent answers with a weekly report"> |
+
 ## Quick start
 
 You need Python 3.12+, a Telegram group with **Topics** turned on, and:
