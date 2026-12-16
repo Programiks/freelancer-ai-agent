@@ -9,7 +9,7 @@ from tests.conftest import make_project
 
 
 @pytest.mark.parametrize(
-    "title, description, skills, expected",
+    "title, description, skills, expected",  # with the default keywords (MetaTrader, TradingView, Bookmap)
     [
         ("MT5 EA", "", [], True),
         ("Indicator", "Port my Pine Script strategy", [], True),
@@ -22,8 +22,25 @@ from tests.conftest import make_project
         ("Logo design", "a logo for a bakery", ["Graphic Design"], False),
     ],
 )
-def test_is_platform(title, description, skills, expected):
-    assert digest.is_platform(make_project(title=title, description=description, skills=skills)) is expected
+def test_default_keywords(cfg, title, description, skills, expected):
+    p = make_project(title=title, description=description, skills=skills)
+    assert digest.matches_keywords(p, cfg) is expected
+
+
+def test_own_keywords(cfg):
+    """Another freelancer puts their own niche in .env and gets their own projects."""
+    web = replace(cfg, filter_keywords=["react", "next.js", "landing page", "scalp*"], filter_exclude=[])
+    assert digest.matches_keywords(make_project(title="Landing page in Next.js", description=""), web)
+    assert digest.matches_keywords(make_project(title="React dashboard", description="", skills=[]), web)
+    assert not digest.matches_keywords(make_project(title="Reactor design", description="", skills=[]), web)
+    assert digest.matches_keywords(make_project(title="Scalping bot", description="", skills=[]), web)
+    assert not digest.matches_keywords(make_project(), web)  # the MetaTrader project is not theirs
+
+
+def test_filter_can_be_switched_off(cfg):
+    logo = make_project(title="Logo design", description="a logo for a bakery", skills=[])
+    assert not digest.passes_filters(logo, cfg)
+    assert digest.passes_filters(logo, replace(cfg, platform_only=False))
 
 
 def test_filters(cfg):

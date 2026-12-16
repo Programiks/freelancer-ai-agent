@@ -79,8 +79,22 @@ class Config:
     trading_skill_ids: list[int] = field(
         default_factory=lambda: [int(x) for x in _list("TRADING_SKILL_IDS", "13,7,1668,3519,3520,3522")]
     )
-    # true = only projects about MetaTrader 4/5, TradingView or Bookmap
+    # true = only projects whose title or description has one of filter_keywords
     platform_only: bool = field(default_factory=lambda: _str("PLATFORM_ONLY", "true").lower() != "false")
+    # The owner's niche. Whole words, any case; "trading view" also matches "TradingView";
+    # "scalp*" = any ending; "EA+forex" = both words must be there. Default: MetaTrader, TradingView, Bookmap.
+    filter_keywords: list[str] = field(
+        default_factory=lambda: _list(
+            "FILTER_KEYWORDS",
+            "meta trader, mt 4, mt 5, mql, mql 4, mql 5, .mq4, .mq5, .ex4, .ex5, expert advisor, "
+            "trading view, pine script, pine, book map, "
+            "EA+forex, EA+fx, EA+broker, EA+stop loss, EA+take profit, EA+lot, EA+xauusd, EA+eurusd, EA+scalp*",
+        )
+    )
+    # Neighbouring niches: a project that only has a matching skill tag is skipped if its text names one
+    filter_exclude: list[str] = field(
+        default_factory=lambda: _list("FILTER_EXCLUDE", "ninja trader, ctrader, thinkorswim, multicharts, quantconnect")
+    )
     # The client's country is not in the API, so the region is guessed by the budget currency
     high_priority_currencies: list[str] = field(
         default_factory=lambda: [

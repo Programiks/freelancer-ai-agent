@@ -53,7 +53,7 @@ TOPICS = {  # key -> tab name
     "agent": "🤖 Агент",
 }
 HELP = (
-    "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
+    "Я шукаю на Freelancer.com нові проєкти за вашими скілами і ключовими словами (FILTER_KEYWORDS у .env) "
     "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
     "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі) · "
     "📊 Статистика · 🤖 Агент (пишіть агенту що завгодно: звіти, пауза, налаштування, побажання) · "
@@ -460,8 +460,8 @@ class Agent:
         async with self._lock:
             if not self.skills:
                 await self.load_skills()
-            # Separate requests, so the many Python/PHP projects do not push MetaTrader ones out
-            # of the 100 newest results; the platform filter then drops what is not relevant.
+            # Separate requests, so the many Python/PHP projects do not push the niche ones out
+            # of the 100 newest results; the keyword filter then drops what is not relevant.
             groups = [g for g in (self.cfg.extra_skill_ids, self.skills, self.cfg.trading_skill_ids) if g]
             by_id: dict[int, Project] = {}
             for ids in groups:

@@ -3,31 +3,43 @@ from __future__ import annotations
 
 import re
 import time
+from functools import lru_cache
 from html import escape
 
 from .config import Config
 from .freelancer import Project
 from .llm import Summary
 
-# The project is about MetaTrader 4/5, TradingView or Bookmap (by title and description)
-PLATFORM_RE = re.compile(
-    r"meta\s*trader|\bmt\s*[45]\b|\bmql\s*[45]?\b|\.mq[45]\b|\.ex[45]\b|expert\s*advisor|"
-    r"trading\s*view|pine\s*script|pinescript|\bpine\b|\bbook\s*map\b",
-    re.IGNORECASE,
-)
-EA_RE = re.compile(r"\bEAs?\b")  # "EA" only in capitals, so ordinary words do not match
-TRADING_RE = re.compile(r"forex|\bfx\b|broker|stop\s*loss|take\s*profit|\blot\b|xauusd|eurusd|scalp", re.I)
-OTHER_PLATFORM_RE = re.compile(r"ninja\s*trader|ctrader|thinkorswim|multicharts|quantconnect", re.I)
+def _word(word: str) -> str:
+    """One keyword as a regex: case-insensitive, whole words only ("book map" does not match "facebook
+    mapping"), a space also matches no space ("trading view" = "TradingView"), a trailing * means
+    "any ending" ("scalp*" = scalp, scalping, scalper)."""
+    prefix = word.endswith("*")
+    word = word.rstrip("*").strip()
+    body = r"\s*".join(re.escape(part) for part in word.split())
+    start = r"\b" if word[:1].isalnum() else ""
+    end = "" if prefix or not word[-1:].isalnum() else r"\b"
+    return start + body + end
 
 
-def is_platform(p: Project) -> bool:
+@lru_cache(maxsize=8)
+def _rules(keywords: tuple[str, ...]) -> list[list[re.Pattern]]:
+    """ "EA+forex" = both words must be in the text: "EA" alone also means EA Sports."""
+    return [[re.compile(_word(part), re.I) for part in k.split("+") if part.strip()] for k in keywords]
+
+
+def _has(text: str, keywords: list[str]) -> bool:
+    return any(rule and all(r.search(text) for r in rule) for rule in _rules(tuple(keywords)))
+
+
+def matches_keywords(p: Project, cfg: Config) -> bool:
+    """Is the project about the owner's niche? The search by skills also brings neighbours
+    (a Python skill brings web sites and parsers), so the title and description are checked too."""
     body = f"{p.title}\n{p.description}"
-    if PLATFORM_RE.search(body):
+    if _has(body, cfg.filter_keywords):
         return True
-    if EA_RE.search(body) and TRADING_RE.search(body):  # "EA" + trading words, not EA Sports
-        return True
-    # a MetaTrader skill tag without a mention in the text counts unless it is another trading platform
-    return bool(PLATFORM_RE.search(" ".join(p.skills)) and not OTHER_PLATFORM_RE.search(body))
+    # a matching skill tag without a mention in the text counts, unless the text names an excluded niche
+    return _has(" ".join(p.skills), cfg.filter_keywords) and not _has(body, cfg.filter_exclude)
 
 
 def is_low_priority(p: Project, cfg: Config) -> bool:
@@ -48,7 +60,7 @@ def is_hot(p: Project, cfg: Config) -> bool:
 
 
 def passes_filters(p: Project, cfg: Config) -> bool:
-    if cfg.platform_only and not is_platform(p):
+    if cfg.platform_only and not matches_keywords(p, cfg):
         return False
     if cfg.project_type in ("fixed", "hourly") and p.type != cfg.project_type:
         return False
