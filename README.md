@@ -22,6 +22,11 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
   own style (learned from my past winning bids in `examples/`) with a suggested price and delivery time.
   I can edit the text, change the amount, or ask for a rewrite ("shorter, mention MT5").
   **The bid is placed only when I press "✅ Надіслати ставку"**; a second press cannot place a second bid.
+- **Tabs in a Telegram group with topics**: 🆕 New · 💼 Bids · ⭐ Bookmarks · ❌ Rejected.
+  A card moves between tabs with its buttons; "💼 Ставка" moves the project to Bids and gives a link
+  that jumps there (a bot cannot switch your tab itself). Rejected cards are deleted after a few days:
+  Telegram does not let bots delete messages older than 48 hours, so the agent deletes and re-creates
+  the whole tab instead. A plain channel or group without topics also works, as one stream.
 - **Owner-only control**: `/search`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 ## How it works
@@ -35,11 +40,11 @@ Freelancer API ──> filter & sort ──> Gemini summaries ──> Telegram c
 | File | Role |
 |---|---|
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object |
-| `agent/storage.py` | SQLite: seen projects, bid drafts and service values |
+| `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, service values |
 | `agent/digest.py` | Filters, priorities and the HTML card |
 | `agent/llm.py` | AI summaries and bid drafts: structured output, model fallback |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
-| `agent/bot.py` | Telegram bot: scheduled search, bid draft buttons, owner commands |
+| `agent/bot.py` | Telegram bot: tabs, card buttons, bid drafts, scheduled search and cleanup, owner commands |
 | `agent/config.py` | All settings from `.env` |
 
 ## Setup
@@ -53,8 +58,9 @@ copy .env.example .env        # then fill in your tokens
 
 You need:
 - a Freelancer.com personal access token: https://accounts.freelancer.com/settings/develop
-- a Telegram bot token from @BotFather, added to a group (a group, not a channel: in a channel the bot
-  cannot tell who wrote a message, so text edits of drafts would not work)
+- a Telegram bot token from @BotFather, added as an admin to a group with **Topics** turned on
+  (a group, not a channel: in a channel the bot cannot tell who wrote a message, so text edits of drafts
+  would not work). The bot needs the rights to manage topics and delete messages.
 - a free Gemini API key: https://aistudio.google.com/apikey
 
 Tokens are kept only in the local `.env` file, which is never committed.

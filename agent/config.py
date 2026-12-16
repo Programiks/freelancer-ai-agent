@@ -56,6 +56,8 @@ class Config:
         ]
     )
 
+    # Days the cards stay in the rejected tab before they are deleted (0 = never)
+    rejected_keep_days: float = field(default_factory=lambda: _float("REJECTED_KEEP_DAYS", 3))
     # Delivery days for a bid draft when the project does not say (the AI may suggest another)
     default_bid_period: int = field(default_factory=lambda: _int("DEFAULT_BID_PERIOD_DAYS", 7))
     # A separate search by Python/Java/trading skills, where Bookmap projects (and MetaTrader ones

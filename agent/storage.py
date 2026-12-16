@@ -1,4 +1,4 @@
-"""SQLite storage: seen projects (each shown once), bid drafts and which message belongs to which project."""
+"""SQLite storage: seen projects (each shown once), bid drafts, and where each project's card lives."""
 from __future__ import annotations
 
 import json
@@ -23,6 +23,12 @@ CREATE TABLE IF NOT EXISTS drafts (
     note TEXT NOT NULL DEFAULT '',
     status TEXT NOT NULL DEFAULT 'draft',  -- draft | sent | cancelled
     bid_id INTEGER,
+    updated_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS marks (
+    project_id INTEGER PRIMARY KEY,
+    status TEXT NOT NULL DEFAULT '',     -- '' | bookmarked | rejected | bid
+    message_id INTEGER,                  -- the project's card in Telegram; 0 = removed for good
     updated_at INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS meta (
@@ -82,6 +88,39 @@ class Storage:
             f"UPDATE drafts SET {cols}, updated_at = ? WHERE project_id = ?",
             [*fields.values(), int(time.time()), project_id],
         )
+        self._db.commit()
+
+    # --- cards: status and Telegram message ---
+    def set_message(self, project_id: int, message_id: int) -> None:
+        self._db.execute(
+            """INSERT INTO marks (project_id, message_id, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET message_id=excluded.message_id""",
+            (project_id, message_id, int(time.time())),
+        )
+        self._db.commit()
+
+    def set_status(self, project_id: int, status: str) -> None:
+        self._db.execute(
+            """INSERT INTO marks (project_id, status, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(project_id) DO UPDATE SET status=excluded.status, updated_at=excluded.updated_at""",
+            (project_id, status, int(time.time())),
+        )
+        self._db.commit()
+
+    def get_message_id(self, project_id: int) -> int | None:
+        row = self._db.execute("SELECT message_id FROM marks WHERE project_id = ?", (project_id,)).fetchone()
+        return row["message_id"] if row else None
+
+    def rejected_cards(self) -> list[tuple[int, int, int]]:
+        """Cards in the rejected tab: (project_id, message_id, when rejected)."""
+        rows = self._db.execute(
+            "SELECT project_id, message_id, updated_at FROM marks WHERE status = 'rejected' AND message_id > 0"
+        ).fetchall()
+        return [(r["project_id"], r["message_id"], r["updated_at"]) for r in rows]
+
+    def drop_card(self, project_id: int) -> None:
+        """The card was removed from Telegram for good (0, not NULL: the project must never come back)."""
+        self._db.execute("UPDATE marks SET message_id = 0 WHERE project_id = ?", (project_id,))
         self._db.commit()
 
     # --- key/value service data ---

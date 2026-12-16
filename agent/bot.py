@@ -1,17 +1,25 @@
 """Telegram bot: posts new projects as cards and places bids only after the owner confirms.
 
-Flow: card -> "💼 Ставка" -> the AI writes a draft -> the owner edits it (text, amount, rewrite)
+Main mode is a group with topics (tabs):
+    🆕 Нові · 💼 Ставки · ⭐ Закладки · ❌ Відхилені
+A card moves between tabs with its buttons. A plain channel or a group without topics also works:
+then everything goes into one stream and only the buttons change.
+
+Bid flow: "💼 Ставка" -> the card moves to "💼 Ставки" -> the AI writes a draft -> the owner edits it
 -> "✅ Надіслати ставку" -> the bid is placed on Freelancer. Nothing is sent without that button.
 """
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import re
+import time
+from html import escape
 
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
 from telegram.constants import ParseMode
-from telegram.error import TelegramError
+from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
 from . import digest
@@ -22,11 +30,17 @@ from .storage import Storage
 
 log = logging.getLogger(__name__)
 
+TOPICS = {  # key -> tab name
+    "new": "🆕 Нові",
+    "bids": "💼 Ставки",
+    "bookmarks": "⭐ Закладки",
+    "rejected": "❌ Відхилені",
+}
 HELP = (
-    "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com і надсилаю їх сюди "
-    "з коротким резюме українською й англійською. "
-    "Кожен проєкт показую один раз.\n\n"
-    "Під карткою — «💼 Ставка»: я напишу чернетку заявки у вашому стилі. "
+    "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
+    "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
+    "Вкладки: 🆕 Нові · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі через кілька днів).\n"
+    "Кнопки під карткою: 💼 Ставка · ⭐ Закладка · ❌ Відхилити.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
     "/search — шукати зараз · /status — стан агента · /stop — скасувати очікування правки"
 )
@@ -35,10 +49,27 @@ PROMPTS = {  # what the bot asks after an edit button; the owner's next message 
     "money": "💲 Надішліть суму і строк у днях, наприклад: 250 5",
     "regen": "🔄 Що змінити? Наприклад «коротше, наголоси на MT5», або «-», щоб просто переписати.",
 }
+MAX_TG = 4000  # Telegram's message limit is 4096
 
 
-def card_keyboard(pid: int) -> InlineKeyboardMarkup:
-    return InlineKeyboardMarkup([[InlineKeyboardButton("💼 Ставка", callback_data=f"bid:{pid}")]])
+# ---------- keyboards ----------
+def card_keyboard(pid: int, place: str = "new") -> InlineKeyboardMarkup | None:
+    """The buttons depend on the tab the card is in."""
+    if place == "bids":  # all actions are under the draft there
+        return None
+    if place == "rejected":
+        return InlineKeyboardMarkup([[InlineKeyboardButton("↩️ Повернути", callback_data=f"unrej:{pid}")]])
+    second = (
+        InlineKeyboardButton("☆ Прибрати із закладок", callback_data=f"unfav:{pid}")
+        if place == "bookmarks"
+        else InlineKeyboardButton("⭐ Закладка", callback_data=f"fav:{pid}")
+    )
+    return InlineKeyboardMarkup(
+        [
+            [InlineKeyboardButton("💼 Ставка", callback_data=f"bid:{pid}")],
+            [second, InlineKeyboardButton("❌ Відхилити", callback_data=f"rej:{pid}")],
+        ]
+    )
 
 
 def draft_keyboard(pid: int) -> InlineKeyboardMarkup:
@@ -58,7 +89,7 @@ def draft_keyboard(pid: int) -> InlineKeyboardMarkup:
 
 
 class Agent:
-    """Everything the bot needs in one place: settings, Freelancer client and the database."""
+    """Everything the bot needs in one place: settings, Freelancer client, AI and the database."""
 
     def __init__(self, cfg: Config):
         self.cfg = cfg
@@ -69,7 +100,20 @@ class Agent:
         self.self_id: int | None = None  # my Freelancer user ID: needed to place bids
         self.pending: tuple[str, int] | None = None  # (edit|money|regen, project): waiting for the owner's text
         self.last_run = "ще не було"
+        self.hub_id: int | str = cfg.telegram_channel  # replaced by the numeric chat ID on start
+        self.forum = False  # a group with topics?
         self._lock = asyncio.Lock()  # two searches at once would post the same project twice
+        self._topic_lock = asyncio.Lock()  # two cards at once must not create the same tab twice
+
+    # ---------- start ----------
+    async def setup(self, bot) -> None:
+        chat = await bot.get_chat(self.cfg.telegram_channel)
+        self.hub_id = chat.id
+        self.forum = bool(getattr(chat, "is_forum", False))
+        log.info("Telegram: %s, mode: %s", chat.title, "tabs" if self.forum else "one stream")
+        if self.forum:
+            for key in TOPICS:
+                await self.topic(bot, key)
 
     async def load_skills(self) -> None:
         # httpx is synchronous: run it in a thread so the bot keeps answering meanwhile
@@ -78,6 +122,107 @@ class Agent:
         self.skills = sorted(int(j["id"]) for j in me.get("jobs") or [])
         log.info("Freelancer: %s, profile skills: %d", me.get("username"), len(self.skills))
 
+    # ---------- tabs ----------
+    async def topic(self, bot, key: str, recreate: bool = False) -> int | None:
+        """The tab's thread ID; creates the tab if needed. None = the main chat (or no tabs at all)."""
+        if not self.forum:
+            return None
+        if key == "new":
+            # "New" lives in the group's built-in General topic: it cannot be deleted, so we rename it once
+            if self.db.get_meta("general_ready") != "1":
+                with contextlib.suppress(TelegramError):
+                    await bot.edit_general_forum_topic(self.hub_id, TOPICS["new"])
+                self.db.set_meta("general_ready", "1")
+            return None  # a message without a thread ID goes to General
+        async with self._topic_lock:
+            saved = self.db.get_meta(f"topic:{key}")
+            if saved and not recreate:
+                return int(saved)
+            t = await bot.create_forum_topic(self.hub_id, TOPICS[key])
+            self.db.set_meta(f"topic:{key}", str(t.message_thread_id))
+            log.info("Tab created: %s", TOPICS[key])
+            return t.message_thread_id
+
+    async def send_to_tab(self, bot, key: str, text: str, **kw) -> Message:
+        """Send into a tab; if the owner deleted the tab by hand, create it again."""
+        thread = await self.topic(bot, key)
+        try:
+            return await self._send(bot, thread, text, **kw)
+        except BadRequest as exc:
+            if not self.forum or "thread" not in str(exc).lower():
+                raise
+            return await self._send(bot, await self.topic(bot, key, recreate=True), text, **kw)
+
+    async def _send(self, bot, thread: int | None, text: str, **kw) -> Message:
+        return await bot.send_message(
+            self.hub_id, text[:MAX_TG], message_thread_id=thread, disable_web_page_preview=True, **kw
+        )
+
+    async def post_card(self, bot, pid: int, place: str, notify: bool = True) -> Message:
+        """The project's card in tab `place`. The card text is saved at the first post and reused."""
+        text = self.db.get_meta(f"post:{pid}") or digest.format_project(await self.project(pid), None, self.cfg)
+        if place == "rejected":
+            text = "❌ " + text
+        msg = await self.send_to_tab(
+            bot, place, text, parse_mode=ParseMode.HTML,
+            disable_notification=not notify, reply_markup=card_keyboard(pid, place),
+        )
+        self.db.set_message(pid, msg.message_id)
+        self.db.set_meta(f"place:{pid}", place)
+        return msg
+
+    async def move_card(self, bot, card: Message, pid: int, place: str) -> None:
+        """Bots cannot move messages: post the card in the new tab and delete the old one."""
+        if not self.forum:  # one stream: only the buttons change
+            if place == "rejected":
+                p = await self.project(pid)
+                await card.edit_text(f"❌ <s>{escape(p.title)}</s>", parse_mode=ParseMode.HTML)
+            else:
+                await card.edit_reply_markup(card_keyboard(pid, place))
+            return
+        await self.post_card(bot, pid, place, notify=False)
+        try:
+            await card.delete()
+        except TelegramError:  # no right to delete: at least remove the buttons
+            await card.edit_reply_markup(None)
+
+    def message_link(self, message_id: int, thread: int | None) -> str:
+        """A link that opens a message (and its tab) in the group: bots cannot switch your tab themselves."""
+        internal = str(self.hub_id).removeprefix("-100")
+        return f"https://t.me/c/{internal}/{thread}/{message_id}" if thread else f"https://t.me/c/{internal}/{message_id}"
+
+    async def cleanup_rejected(self, bot) -> int:
+        """Deletes cards that have been in the rejected tab longer than REJECTED_KEEP_DAYS."""
+        days = self.cfg.rejected_keep_days
+        if days <= 0 or not self.forum:
+            return 0
+        cards = self.db.rejected_cards()
+        border = time.time() - days * 86400
+        old = [(pid, mid) for pid, mid, at in cards if at < border]
+        if not old:
+            return 0
+        too_old = False  # Telegram does not let bots delete messages older than 48 hours
+        for pid, mid in old:
+            try:
+                await bot.delete_message(self.hub_id, mid)
+            except TelegramError:
+                too_old = True
+            self.db.drop_card(pid)
+        if too_old:
+            # Workaround: a whole tab can be deleted whatever the age of its messages.
+            # Delete the tab, create it again and re-post the cards that are still young enough.
+            keep = [pid for pid, _, at in cards if at >= border]
+            saved = self.db.get_meta("topic:rejected")
+            if saved:
+                with contextlib.suppress(TelegramError):
+                    await bot.delete_forum_topic(self.hub_id, int(saved))
+            await self.topic(bot, "rejected", recreate=True)
+            for pid in keep:
+                await self.post_card(bot, pid, "rejected", notify=False)
+        log.info("Rejected tab: %d old cards removed", len(old))
+        return len(old)
+
+    # ---------- search ----------
     async def search(self, bot) -> str:
         async with self._lock:
             if not self.skills:
@@ -98,20 +243,14 @@ class Agent:
                 summaries.update(await asyncio.to_thread(self.llm.summarize, chosen[i : i + 10]))
 
             # all new projects count as seen, even filtered out ones: they will not come back.
-            # Saved before posting, because the "💼 Ставка" button needs the project from the database.
+            # Saved before posting, because the buttons need the project from the database.
             self.db.mark_seen(new)
             sent = 0
             for p in chosen:
                 low = digest.is_low_priority(p, self.cfg) and not digest.is_hot(p, self.cfg)
+                self.db.set_meta(f"post:{p.id}", digest.format_project(p, summaries.get(p.id), self.cfg))
                 try:
-                    await bot.send_message(
-                        chat_id=self.cfg.telegram_channel,
-                        text=digest.format_project(p, summaries.get(p.id), self.cfg),
-                        parse_mode=ParseMode.HTML,
-                        disable_web_page_preview=True,
-                        disable_notification=low,  # low-priority projects arrive silently
-                        reply_markup=card_keyboard(p.id),
-                    )
+                    await self.post_card(bot, p.id, "new", notify=not low)  # low priority arrives silently
                     sent += 1
                 except TelegramError as exc:
                     log.warning("Project %s was not sent: %s", p.id, exc)
@@ -135,11 +274,14 @@ class Agent:
         p, d = await self.project(pid), self.db.get_draft(pid)
         return digest.format_draft(p, d["amount"], d["period"], d["text"], d["note"], d["status"])
 
-    async def show_draft(self, bot, chat_id: int, pid: int) -> None:
-        await bot.send_message(
-            chat_id, await self.draft_text(pid), parse_mode=ParseMode.HTML,
-            disable_web_page_preview=True, reply_markup=draft_keyboard(pid),
-        )
+    async def show_draft(self, bot, pid: int, chat_id: int, thread: int | None) -> None:
+        """In tab mode the draft always goes to "💼 Ставки"."""
+        kw = dict(parse_mode=ParseMode.HTML, reply_markup=draft_keyboard(pid))
+        text = await self.draft_text(pid)
+        if self.forum:
+            await self.send_to_tab(bot, "bids", text, **kw)
+        else:
+            await bot.send_message(chat_id, text, message_thread_id=thread, disable_web_page_preview=True, **kw)
 
     async def place_bid(self, pid: int) -> str:
         d = self.db.get_draft(pid)
@@ -152,13 +294,24 @@ class Agent:
         log.info("Bid placed on project %s", pid)
         return "Ставку подано ✅"
 
-    async def apply_pending(self, bot, chat_id: int, text: str) -> None:
+    async def after_bid_sent(self, bot, pid: int) -> None:
+        """The bid is placed: the project lives only in "💼 Ставки", its card elsewhere is removed."""
+        self.db.set_status(pid, "bid")
+        if not self.forum or self.db.get_meta(f"place:{pid}") == "bids":
+            return
+        mid = self.db.get_message_id(pid)
+        if mid:
+            with contextlib.suppress(TelegramError):
+                await bot.delete_message(self.hub_id, mid)
+            self.db.drop_card(pid)
+
+    async def apply_pending(self, bot, chat_id: int, thread: int | None, text: str) -> None:
         """The owner's answer after ✏️ / 💲 / 🔄."""
         action, pid = self.pending
         self.pending = None
         d = self.db.get_draft(pid)
         if not d or d["status"] != "draft":
-            await bot.send_message(chat_id, "Ця чернетка вже неактивна.")
+            await bot.send_message(chat_id, "Ця чернетка вже неактивна.", message_thread_id=thread)
             return
         if action == "edit":
             self.db.update_draft(pid, text=text)
@@ -166,16 +319,16 @@ class Agent:
             nums = re.findall(r"\d+(?:[.,]\d+)?", text)
             if not nums:
                 self.pending = (action, pid)  # ask again
-                await bot.send_message(chat_id, "Не бачу числа. Приклад: 250 5")
+                await bot.send_message(chat_id, "Не бачу числа. Приклад: 250 5", message_thread_id=thread)
                 return
             fields = {"amount": float(nums[0].replace(",", ".")), "note": ""}  # the AI's note was about the old price
             if len(nums) > 1:
                 fields["period"] = int(float(nums[1].replace(",", ".")))
             self.db.update_draft(pid, **fields)
         elif action == "regen":
-            await bot.send_chat_action(chat_id, "typing")
+            await bot.send_chat_action(chat_id, "typing", message_thread_id=thread)
             await self.make_draft(pid, extra="" if text.strip() == "-" else text)
-        await self.show_draft(bot, chat_id, pid)
+        await self.show_draft(bot, pid, chat_id, thread)
 
 
 # ---------- Telegram handlers ----------
@@ -186,6 +339,10 @@ def _agent(context: ContextTypes.DEFAULT_TYPE) -> Agent:
 def _is_owner(agent: Agent, update: Update) -> bool:
     user = update.effective_user
     return bool(user and agent.cfg.owner_id and user.id == agent.cfg.owner_id)
+
+
+def _thread(msg: Message) -> int | None:
+    return msg.message_thread_id if msg.is_topic_message else None
 
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -217,7 +374,8 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
     if not _is_owner(agent, update):
         return
     await update.effective_message.reply_text(
-        f"Останній пошук: {agent.last_run}\nІнтервал: {agent.cfg.poll_minutes} хв"
+        f"Останній пошук: {agent.last_run}\nІнтервал: {agent.cfg.poll_minutes} хв\n"
+        f"Режим: {'група з вкладками' if agent.forum else 'одна стрічка'}"
     )
 
 
@@ -232,7 +390,7 @@ async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     query = update.callback_query
-    m = re.fullmatch(r"(bid|send|edit|money|regen|cancel):(\d+)", query.data or "")
+    m = re.fullmatch(r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav):(\d+)", query.data or "")
     if not m:
         await query.answer()
         return
@@ -240,7 +398,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await query.answer("Цими кнопками може користуватися тільки власник агента.", show_alert=True)
         return
     action, pid = m.group(1), int(m.group(2))
-    chat_id = query.message.chat_id
+    msg = query.message
+    chat_id, thread = msg.chat_id, _thread(msg)
     bot = context.bot
     try:
         if action == "bid":
@@ -248,32 +407,80 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             if d and d["status"] == "sent":
                 await query.answer("На цей проєкт ставку вже подано.", show_alert=True)
                 return
-            await query.answer("Готую чернетку…")
-            await bot.send_chat_action(chat_id, "typing")
+            bids_thread = await agent.topic(bot, "bids")
+            if agent.forum and thread != bids_thread:
+                # a bid has started: from any tab the project moves to "💼 Ставки"
+                await query.answer("Переношу у «💼 Ставки»…")
+                card = await agent.post_card(bot, pid, "bids", notify=False)
+                with contextlib.suppress(TelegramError):
+                    await msg.delete()
+                # the bot cannot switch your tab, so it gives a button that opens the project there
+                note = await bot.send_message(
+                    chat_id, "💼 Проєкт у вкладці «Ставки», там готується чернетка.",
+                    message_thread_id=thread, disable_notification=True,
+                    reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton(
+                        "➡️ Перейти до ставки", url=agent.message_link(card.message_id, bids_thread))]]),
+                )
+                context.job_queue.run_once(_delete_later, 120, data=(chat_id, note.message_id))  # no clutter
+            else:
+                await query.answer("Готую чернетку…")
+            await bot.send_chat_action(chat_id, "typing", message_thread_id=bids_thread or thread)
             await agent.make_draft(pid)
-            await agent.show_draft(bot, chat_id, pid)
+            await agent.show_draft(bot, pid, chat_id, thread)
+
         elif action == "send":
             await query.answer("Подаю ставку…")
             result = await agent.place_bid(pid)
+            if (agent.db.get_draft(pid) or {"status": ""})["status"] == "sent":
+                await agent.after_bid_sent(bot, pid)
             await query.edit_message_text(  # the draft turns into "✅ Ставку подано" without buttons
                 await agent.draft_text(pid), parse_mode=ParseMode.HTML, disable_web_page_preview=True
             )
-            await bot.send_message(chat_id, result)
+            await bot.send_message(chat_id, result, message_thread_id=thread)
+
         elif action == "cancel":
             agent.db.update_draft(pid, status="cancelled")
             agent.pending = None
-            await query.answer("Скасовано")
-            await query.edit_message_text(
-                await agent.draft_text(pid), parse_mode=ParseMode.HTML, disable_web_page_preview=True
-            )
-        else:  # edit | money | regen: wait for the owner's next message
+            if agent.forum:
+                # changed my mind: the draft and the card leave "Ставки", the project returns to "Нові"
+                await query.answer("Скасовано, проєкт повернуто в «🆕 Нові»")
+                card_in_bids = agent.db.get_message_id(pid)
+                await agent.move_card(bot, msg, pid, "new")  # card -> "Нові", the draft message is deleted
+                if card_in_bids:
+                    with contextlib.suppress(TelegramError):
+                        await bot.delete_message(agent.hub_id, card_in_bids)
+            else:
+                await query.answer("Скасовано")
+                await query.edit_message_text(
+                    await agent.draft_text(pid), parse_mode=ParseMode.HTML, disable_web_page_preview=True
+                )
+
+        elif action in ("edit", "money", "regen"):  # wait for the owner's next message
             agent.pending = (action, pid)
             await query.answer()
-            await bot.send_message(chat_id, PROMPTS[action])
+            await bot.send_message(chat_id, PROMPTS[action], message_thread_id=thread)
+
+        elif action == "rej":
+            agent.db.set_status(pid, "rejected")
+            await query.answer("Відхилено" + (" → «❌ Відхилені»" if agent.forum else ""))
+            await agent.move_card(bot, msg, pid, "rejected")
+
+        elif action in ("unrej", "unfav"):
+            agent.db.set_status(pid, "")
+            await query.answer("Повернуто в «🆕 Нові»")
+            await agent.move_card(bot, msg, pid, "new")
+
+        elif action == "fav":
+            agent.db.set_status(pid, "bookmarked")
+            await query.answer("⭐ Додано в закладки")
+            await agent.move_card(bot, msg, pid, "bookmarks")
+
     except FreelancerError as exc:
-        await bot.send_message(chat_id, f"❌ Freelancer відмовив: {exc}")
+        await bot.send_message(chat_id, f"❌ Freelancer відмовив: {exc}", message_thread_id=thread)
     except RuntimeError as exc:  # the AI did not answer
-        await bot.send_message(chat_id, f"❌ {exc}")
+        await bot.send_message(chat_id, f"❌ {exc}", message_thread_id=thread)
+    except TelegramError as exc:
+        log.error("Telegram: %s", exc)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -283,9 +490,15 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     msg = update.effective_message
     try:
-        await agent.apply_pending(context.bot, msg.chat_id, msg.text.strip())
+        await agent.apply_pending(context.bot, msg.chat_id, _thread(msg), msg.text.strip())
     except RuntimeError as exc:
         await msg.reply_text(f"❌ {exc}")
+
+
+async def _delete_later(context: ContextTypes.DEFAULT_TYPE) -> None:
+    chat_id, message_id = context.job.data
+    with contextlib.suppress(TelegramError):
+        await context.bot.delete_message(chat_id, message_id)
 
 
 async def scheduled_search(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -297,9 +510,21 @@ async def scheduled_search(context: ContextTypes.DEFAULT_TYPE) -> None:
         agent.last_run = f"помилка: {exc}"
 
 
+async def scheduled_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await _agent(context).cleanup_rejected(context.bot)
+    except TelegramError as exc:
+        log.error("Rejected tab cleanup failed: %s", exc)
+
+
 def build_app(cfg: Config) -> Application:
-    app = Application.builder().token(cfg.telegram_token).build()
-    app.bot_data["agent"] = Agent(cfg)
+    agent = Agent(cfg)
+
+    async def post_init(app: Application) -> None:
+        await agent.setup(app.bot)
+
+    app = Application.builder().token(cfg.telegram_token).post_init(post_init).build()
+    app.bot_data["agent"] = agent
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -307,4 +532,5 @@ def build_app(cfg: Config) -> Application:
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.job_queue.run_repeating(scheduled_search, interval=cfg.poll_minutes * 60, first=10)
+    app.job_queue.run_repeating(scheduled_cleanup, interval=3600, first=60)  # every hour
     return app
