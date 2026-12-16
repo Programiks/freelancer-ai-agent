@@ -8,6 +8,9 @@ then everything goes into one stream and only the buttons change.
 Agent tab: "🤖 Агент" - talk to the agent in plain words (reports, pause, settings, wishes);
 the AI acts through a fixed list of tools, see assistant.py.
 
+Clients: "📨 Name · project" - a tab per Freelancer conversation with translation and a draft reply,
+sent only after "✅ Надіслати клієнту" (see clients.py).
+
 Discussion: "💬 Обговорити" -> the card moves to "💬 Обговорення" and every message there is a question
 to the AI about that project (one project at a time) -> "🏁 Завершити" -> bookmark / reject / back to new.
 
@@ -34,6 +37,7 @@ from . import digest, stats
 from .config import DATA_DIR, Config
 from .freelancer import FreelancerClient, FreelancerError, Project
 from .assistant import SETTINGS, Assistant, show_value
+from .clients import ClientChats
 from .llm import make_llm
 from .storage import Storage
 
@@ -52,7 +56,8 @@ HELP = (
     "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
     "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
     "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі) · "
-    "📊 Статистика · 🤖 Агент (пишіть агенту що завгодно: звіти, пауза, налаштування, побажання).\n"
+    "📊 Статистика · 🤖 Агент (пишіть агенту що завгодно: звіти, пауза, налаштування, побажання) · "
+    "📨 Ім'я клієнта (окрема вкладка на кожну розмову: переклад, чернетка відповіді, ✅ Надіслати).\n"
     "Кнопки під карткою: 💼 Ставка · 💬 Обговорити · ⭐ Закладка · ❌ Відхилити.\n"
     "В обговоренні просто пишіть або надсилайте голосові: чи варто брати, скільки просити, що спитати в клієнта.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
@@ -156,6 +161,7 @@ class Agent:
         self.db = Storage(DATA_DIR / "agent.db")
         self.cfg = self._with_overrides(cfg)  # .env + what was changed in the "🤖 Агент" tab
         self.assistant = Assistant(self)
+        self.clients = ClientChats(self)
         self.proposals: dict[int, tuple[str, object]] = {}  # settings changes waiting for ✅ / ❌
         self.job_queue = None  # to reschedule the search when its interval changes
         self.llm = make_llm(cfg)  # Claude first, Gemini as the fallback
@@ -653,7 +659,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     query = update.callback_query
     m = re.fullmatch(
-        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew|stats|quota|aset|ano):(\d+)",
+        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew|stats|quota|aset|ano|csend|cskip):(\d+)",
         query.data or "",
     )
     if not m:
@@ -667,6 +673,24 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, thread = msg.chat_id, _thread(msg)
     bot = context.bot
     try:
+        if action == "csend":
+            await query.answer("Надсилаю клієнту…")
+            text = await agent.clients.send_reply(pid)
+            with contextlib.suppress(TelegramError):
+                await query.edit_message_reply_markup(None)
+            await bot.send_message(
+                chat_id, f"✅ Надіслано клієнту:\n\n{text}" if text else "Чернетки вже немає (надіслано або скасовано).",
+                message_thread_id=thread, disable_notification=True,
+            )
+            return
+
+        if action == "cskip":
+            agent.clients.skip_reply(pid)
+            await query.answer("Не надсилаю")
+            with contextlib.suppress(TelegramError):
+                await query.edit_message_reply_markup(None)
+            return
+
         if action in ("aset", "ano"):
             proposal = agent.proposals.pop(pid, None)
             if proposal is None:  # e.g. the bot was restarted: pending proposals live in memory only
@@ -811,8 +835,10 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
 
 
 async def _route(agent: Agent, bot, msg: Message) -> str | None:
-    """Who should get the owner's words: "pending" (an edit answer), "talk" (the discussion),
-    "agent" (the "🤖 Агент" tab) or None (your own notes in other tabs are ignored)."""
+    """Who should get the owner's words: "client" (a conversation tab), "pending" (an edit answer),
+    "talk" (the discussion), "agent" (the "🤖 Агент" tab) or None (your own notes in other tabs are ignored)."""
+    if agent.forum and _thread(msg) and agent.db.chat_by_topic(_thread(msg)):
+        return "client"
     if agent.pending is not None:
         return "pending"
     if not agent.forum:  # one stream: the discussion if there is one, otherwise the agent
@@ -830,6 +856,9 @@ async def _handle_owner_text(agent: Agent, bot, msg: Message, text: str, route: 
     thread = _thread(msg)
     if route == "pending":
         await agent.apply_pending(bot, msg.chat_id, thread, text)
+    elif route == "client":
+        await bot.send_chat_action(msg.chat_id, "typing", message_thread_id=thread)
+        await agent.clients.owner_input(bot, thread, text)
     elif route == "talk":
         await agent.discuss(bot, agent.active_talk(), msg.chat_id, thread, text)
     else:
@@ -887,6 +916,17 @@ async def scheduled_search(context: ContextTypes.DEFAULT_TYPE) -> None:
         agent.last_run = f"помилка: {exc}"
 
 
+async def scheduled_chats(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await _agent(context).clients.poll(context.bot)
+    except (FreelancerError, RuntimeError, TelegramError) as exc:  # e.g. no internet: try again next time
+        log.error("Conversations: %s", exc)
+
+
+async def scheduled_chats_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
+    await _agent(context).clients.cleanup(context.bot)
+
+
 async def scheduled_stats(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         await _agent(context).refresh_stats(context.bot)
@@ -922,4 +962,6 @@ def build_app(cfg: Config) -> Application:
     app.job_queue.run_repeating(scheduled_search, interval=agent.cfg.poll_minutes * 60, first=10, name="search")
     app.job_queue.run_repeating(scheduled_cleanup, interval=3600, first=60)  # every hour
     app.job_queue.run_repeating(scheduled_stats, interval=600, first=30)  # every 10 minutes
+    app.job_queue.run_repeating(scheduled_chats, interval=120, first=20)  # client messages: every 2 minutes
+    app.job_queue.run_repeating(scheduled_chats_cleanup, interval=3600, first=120)
     return app

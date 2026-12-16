@@ -37,6 +37,14 @@ CREATE TABLE IF NOT EXISTS events (     -- for statistics: what happened to whic
     kind TEXT NOT NULL                   -- shown | talk | draft | bid | bookmarked | rejected
 );
 CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
+CREATE TABLE IF NOT EXISTS chats (      -- a Freelancer conversation <-> its Telegram tab
+    thread_id INTEGER PRIMARY KEY,
+    project_id INTEGER,
+    client_name TEXT NOT NULL DEFAULT '',
+    topic_id INTEGER,                    -- the "📨 …" tab; NULL = closed
+    last_msg_id INTEGER NOT NULL DEFAULT 0,  -- the newest message already handled
+    updated_at INTEGER NOT NULL
+);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -95,6 +103,25 @@ class Storage:
             [*fields.values(), int(time.time()), project_id],
         )
         self._db.commit()
+
+    # --- conversations with clients ---
+    def get_chat(self, thread_id: int) -> sqlite3.Row | None:
+        return self._db.execute("SELECT * FROM chats WHERE thread_id = ?", (thread_id,)).fetchone()
+
+    def chat_by_topic(self, topic_id: int) -> sqlite3.Row | None:
+        return self._db.execute("SELECT * FROM chats WHERE topic_id = ?", (topic_id,)).fetchone()
+
+    def save_chat(self, thread_id: int, **fields) -> None:
+        """Creates the row if needed and updates the given fields (column names come only from our code)."""
+        if self.get_chat(thread_id) is None:
+            self._db.execute("INSERT INTO chats (thread_id, updated_at) VALUES (?, ?)", (thread_id, int(time.time())))
+        if fields:
+            cols = ", ".join(f"{k} = ?" for k in fields)
+            self._db.execute(f"UPDATE chats SET {cols} WHERE thread_id = ?", [*fields.values(), thread_id])
+        self._db.commit()
+
+    def open_chats(self) -> list[sqlite3.Row]:
+        return self._db.execute("SELECT * FROM chats WHERE topic_id IS NOT NULL").fetchall()
 
     # --- statistics ---
     def log_event(self, project_id: int, kind: str) -> None:

@@ -18,7 +18,7 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 
 **Telegram**
 - **Cards**: title, budget (converted to USD), number of bids, client details, link, AI summary.
-- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics · 🤖 Agent.
+- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics · 🤖 Agent · 📨 a tab per client conversation.
   A card moves between tabs with its buttons; "💼 Ставка" moves the project to Bids and gives a link
   that jumps there (a bot cannot switch your tab itself). Rejected cards are deleted after a few days:
   Telegram does not let bots delete messages older than 48 hours, so the agent deletes and re-creates
@@ -30,6 +30,13 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 - **Remaining bids**: Freelancer does not return this number, so the agent simulates it from the plan
   (bid limit and refill time) and my bid history; if it drifts, I type the exact number from the website
   once and the estimate continues from it. Shown under every draft, so I know if a bid is worth spending.
+- **Client conversations**: a separate tab "📨 Name · project" for every Freelancer conversation where
+  a client writes (needs a group with topics). The agent polls the official Messages API every 2 minutes;
+  on the first run it only remembers where each conversation ends, so old messages are not dumped into Telegram.
+  Each new client message comes with a Ukrainian translation, a short comment and a draft reply in my style;
+  in the tab I can ask a question or say what to answer, by text or voice, and the draft is rewritten.
+  **Nothing is sent without "✅ Надіслати клієнту"**, and the button sends exactly the draft I saw.
+  Tabs of quiet conversations are removed after `CHAT_KEEP_DAYS`.
 - **Owner-only control**: `/search`, `/stats`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 **AI**
@@ -75,10 +82,12 @@ Freelancer API ──> filter & sort ──> AI summary ──> Telegram card in
                                                         │
                     bid draft ──> owner edits ──> ✅ ──> bid placed on Freelancer
 
+client writes on Freelancer ──> 📨 tab: message + translation + comment + draft reply ──> ✅ ──> sent
+
 owner in 🤖 Agent ──> AI ──> tool calls (stats, bids, pause, settings…) ──> results ──> AI ──> answer + ✅ buttons
 
 SQLite keeps: seen projects, card status and message IDs, drafts, discussion history, events for statistics,
-settings changed from the Agent tab, wishes
+settings changed from the Agent tab, wishes, conversation <-> tab links
 ```
 
 | File | Role |
@@ -92,6 +101,7 @@ settings changed from the Agent tab, wishes
 | `agent/llm.py` | AI providers (Claude, Gemini) with fallback; summaries, bid drafts, discussion, voice |
 | `agent/voice.py` | Local speech recognition (Whisper): Telegram ogg -> 16 kHz mono -> text |
 | `agent/assistant.py` | The Agent tab: tool-calling loop, tool whitelist, typed settings whitelist |
+| `agent/clients.py` | Client conversations: polling Freelancer messages, a tab per conversation, draft replies |
 | `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
 

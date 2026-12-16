@@ -114,6 +114,31 @@ class FreelancerClient:
         projects = data.get("projects") or {}
         return [{**b, "project": projects.get(str(b["project_id"])) or {}} for b in data.get("bids") or []]
 
+    # --- messages with clients ---
+    def threads(self, limit: int = 20) -> list[dict]:
+        """Recent conversations (newest first), each with its last message in thread["message"]."""
+        result = self._request(
+            "GET", "/messages/0.1/threads/", params={"limit": limit, "last_message": "true", "thread_details": "true"}
+        )
+        return result.get("threads") or []
+
+    def thread_messages(self, thread_id: int, limit: int = 30) -> list[dict]:
+        """Messages of one conversation, oldest first."""
+        result = self._request("GET", "/messages/0.1/messages/", params={"threads[]": thread_id, "limit": limit})
+        return sorted(result.get("messages") or [], key=lambda m: m["id"])
+
+    def send_message(self, thread_id: int, text: str) -> dict:
+        return self._request("POST", f"/messages/0.1/threads/{thread_id}/messages/", data={"message": text})
+
+    def user_names(self, ids: list[int]) -> dict[int, str]:
+        if not ids:
+            return {}
+        result = self._request("GET", "/users/0.1/users/", params=[("users[]", i) for i in ids])
+        return {
+            int(uid): u.get("public_name") or u.get("display_name") or u.get("username") or str(uid)
+            for uid, u in (result.get("users") or {}).items()
+        }
+
     def membership(self) -> dict:
         """The plan: bid_limit (max bids) and time_bid_refreshed (seconds until one bid comes back)."""
         me = self._request("GET", "/users/0.1/self/", params={"membership_details": "true"})
