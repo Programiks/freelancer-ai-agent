@@ -3,6 +3,8 @@
     python main.py          - start the Telegram bot (runs until you close the window)
     python main.py --check  - verify the tokens without posting anything
     python main.py --ids    - show chat IDs and your Telegram ID (to fill in .env)
+
+Only one copy can run at a time: a second one exits with code 3 (run_agent.ps1 then shows the log).
 """
 import argparse
 import asyncio
@@ -12,20 +14,42 @@ from logging.handlers import RotatingFileHandler
 
 from agent.config import DATA_DIR, Config
 
+ALREADY_RUNNING = 3  # exit code when the agent is already running
+_lock_file = None  # kept open while the agent runs: the OS releases the lock even if the process crashes
+
+
+def single_instance() -> bool:
+    """Only one copy of the agent. A second one would fight the first for Telegram updates
+    ("Conflict: terminated by other getUpdates request") and post every project twice."""
+    global _lock_file
+    DATA_DIR.mkdir(exist_ok=True)
+    _lock_file = open(DATA_DIR / "agent.lock", "a+")
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            msvcrt.locking(_lock_file.fileno(), msvcrt.LK_NBLCK, 1)  # non-blocking: fail at once if taken
+        else:
+            import fcntl
+
+            fcntl.flock(_lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
 
 def setup_logging() -> None:
     for stream in (sys.stdout, sys.stderr):  # the Windows console can't print emoji and ₹ by default
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="replace")
     DATA_DIR.mkdir(exist_ok=True)
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-        handlers=[
-            logging.StreamHandler(sys.stdout),
-            RotatingFileHandler(DATA_DIR / "agent.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"),
-        ],
-    )
+    # the log file rotates at 1 MB and keeps 3 old files, so it never fills the disk
+    handlers: list[logging.Handler] = [
+        RotatingFileHandler(DATA_DIR / "agent.log", maxBytes=1_000_000, backupCount=3, encoding="utf-8"),
+    ]
+    if sys.stdout is not None:  # pythonw.exe (background, no window) has no console at all
+        handlers.append(logging.StreamHandler(sys.stdout))
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s", handlers=handlers)
     for noisy in ("httpx", "telegram", "apscheduler"):  # keep the log readable
         logging.getLogger(noisy).setLevel(logging.WARNING)
 
@@ -100,6 +124,10 @@ def main() -> None:
     if args.check:
         asyncio.run(check(cfg))
         return
+
+    if not single_instance():
+        print("The agent is already running (in the background or in another window).")
+        sys.exit(ALREADY_RUNNING)
 
     from agent.bot import build_app
 

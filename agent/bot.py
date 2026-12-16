@@ -941,6 +941,11 @@ async def scheduled_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("Rejected tab cleanup failed: %s", exc)
 
 
+async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Any unexpected error in a handler goes to the log with its traceback; the bot keeps running."""
+    log.exception("Unhandled error", exc_info=context.error)
+
+
 def build_app(cfg: Config) -> Application:
     agent = Agent(cfg)
 
@@ -956,6 +961,7 @@ def build_app(cfg: Config) -> Application:
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(on_button))
+    app.add_error_handler(on_error)
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     # the interval comes from agent.cfg: it may have been changed in the "🤖 Агент" tab

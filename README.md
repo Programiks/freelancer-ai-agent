@@ -37,6 +37,10 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
   in the tab I can ask a question or say what to answer, by text or voice, and the draft is rewritten.
   **Nothing is sent without "✅ Надіслати клієнту"**, and the button sends exactly the draft I saw.
   Tabs of quiet conversations are removed after `CHAT_KEEP_DAYS`.
+- **Runs in the background on Windows**: a Task Scheduler task starts it after login without a window
+  and restarts it within a minute if it crashes. Only one copy can run (a file lock): a second one would
+  fight the first for Telegram updates and post every project twice. Unexpected errors go to a rotating
+  log file with the traceback, and the bot keeps working.
 - **Owner-only control**: `/search`, `/stats`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 **AI**
@@ -92,7 +96,8 @@ settings changed from the Agent tab, wishes, conversation <-> tab links
 
 | File | Role |
 |---|---|
-| `main.py` | Entry point: start the bot, `--check` tokens and AI, `--ids` |
+| `main.py` | Entry point: start the bot, `--check` tokens and AI, `--ids`; single-instance lock, logging |
+| `run_agent.ps1`, `install_autostart.ps1` | Start in a window / register the background autostart task (Windows) |
 | `agent/config.py` | All settings from `.env` |
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object; placing bids |
 | `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, events, service values |
@@ -139,3 +144,16 @@ python main.py --ids     # find your chat ID and Telegram ID for .env
 python main.py --check   # verify all tokens and each AI provider without posting anything
 python main.py           # start the agent
 ```
+
+### Run in the background (Windows)
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1          # start with Windows, restart on crash
+Start-ScheduledTask -TaskName "Freelancer AI Agent"                       # start now
+Stop-ScheduledTask -TaskName "Freelancer AI Agent"                        # stop
+powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1 -Remove  # remove the autostart
+.\run_agent.ps1   # run in a window; if it already runs in the background, shows the live log
+```
+
+The log is in `data/agent.log`. One bot token = one running agent: do not run two copies
+(for example, from two folders) with the same `TELEGRAM_BOT_TOKEN`.
