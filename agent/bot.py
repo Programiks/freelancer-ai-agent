@@ -29,7 +29,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from . import digest
 from .config import DATA_DIR, Config
 from .freelancer import FreelancerClient, FreelancerError, Project
-from .llm import LLM
+from .llm import make_llm
 from .storage import Storage
 
 log = logging.getLogger(__name__)
@@ -125,7 +125,7 @@ class Agent:
         self.cfg = cfg
         self.fl = FreelancerClient(cfg.freelancer_token)
         self.db = Storage(DATA_DIR / "agent.db")
-        self.llm = LLM(cfg.gemini_key, cfg.gemini_models)
+        self.llm = make_llm(cfg)  # Claude first, Gemini as the fallback
         self.skills: list[int] = []
         self.self_id: int | None = None  # my Freelancer user ID: needed to place bids
         self.pending: tuple[str, int] | None = None  # (edit|money|regen, project): waiting for the owner's text

@@ -1,14 +1,23 @@
-"""The agent's "brain" (Google Gemini): project summaries in Ukrainian and English, bid drafts."""
+"""The agent's "brain": project summaries, bid drafts and discussion.
+
+Claude is the main model, Google Gemini is the fallback: if one provider fails, the next one answers."""
 from __future__ import annotations
 
+import glob
+import json
 import logging
+import os
+import shutil
+import subprocess
 import time
+from pathlib import Path
+from typing import Protocol
 
 from google import genai
 from google.genai import errors, types
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, TypeAdapter
 
-from .config import EXAMPLES_DIR
+from .config import DATA_DIR, EXAMPLES_DIR
 from .freelancer import Project
 
 log = logging.getLogger(__name__)
@@ -88,15 +97,26 @@ def _project_block(p: Project) -> str:
     )
 
 
-class LLM:
+class Provider(Protocol):
+    """Any AI service the agent can ask. To add another one (OpenAI, a local model...) write a class
+    with these two members: the rest of the code does not change."""
+
+    name: str
+
+    def generate(self, system: str, prompt: str, schema, temperature: float, fast: bool): ...
+
+
+class GeminiProvider:
+    """Google Gemini through the official SDK and a free API key."""
+
+    name = "Gemini"
+
     def __init__(self, api_key: str, models: list[str]):
         self._client = genai.Client(api_key=api_key)
         self._models = models  # tried in order: when one hits its free quota, the next one is used
 
-    def _generate(self, system: str, prompt: str, schema, temperature: float = 0.4):
-        """Ask the models one by one; retry the same model once only if it was overloaded (503).
-
-        schema = a pydantic model -> a validated object; schema = None -> plain text."""
+    def generate(self, system: str, prompt: str, schema, temperature: float, fast: bool):
+        """Ask the models one by one; retry the same model once only if it was overloaded (503)."""
         config = {"system_instruction": system, "temperature": temperature}
         if schema is not None:
             # Gemini returns JSON that matches the pydantic model
@@ -111,9 +131,7 @@ class LLM:
                 try:
                     started = time.monotonic()
                     resp = self._client.models.generate_content(
-                        model=model,
-                        contents=prompt,
-                        config=types.GenerateContentConfig(**config),
+                        model=model, contents=prompt, config=types.GenerateContentConfig(**config)
                     )
                     log.info("Gemini %s: %.1f s", model, time.monotonic() - started)
                     result = resp.parsed if schema is not None else (resp.text or "").strip()
@@ -124,6 +142,106 @@ class LLM:
                     log.warning("Gemini %s: %s", model, exc)
                     last_error = exc
         raise RuntimeError(f"Gemini is unavailable: {last_error}")
+
+
+def find_claude_cli(configured: str = "") -> str | None:
+    """Claude Code: the path from .env, or `claude` in PATH, or the copy inside the Claude desktop app."""
+    if configured:
+        return configured if Path(configured).exists() else None
+    found = shutil.which("claude")
+    if found:
+        return found
+    base = os.environ.get("LOCALAPPDATA", "")
+    candidates = glob.glob(os.path.join(base, "Claude-Data", "*", "claude-code", "*", "*", "claude.exe"))
+    candidates.sort(key=os.path.getmtime)
+    return candidates[-1] if candidates else None
+
+
+class ClaudeCLI:
+    """Claude through Claude Code in non-interactive mode (`claude -p`): uses your Claude subscription,
+    no API key needed. The answer comes back as JSON; with a schema Claude must fill that exact structure."""
+
+    name = "Claude"
+
+    def __init__(self, exe: str, model: str, fast_model: str, timeout: int = 180):
+        self.exe, self.model, self.fast_model, self.timeout = exe, model, fast_model, timeout
+        self.workdir = DATA_DIR / "claude"  # an empty folder: Claude must not see the project files
+        self.workdir.mkdir(parents=True, exist_ok=True)
+
+    def generate(self, system: str, prompt: str, schema, temperature: float, fast: bool):
+        model = self.fast_model if fast else self.model  # a quicker model for the conversation
+        cmd = [
+            self.exe, "-p", "--model", model, "--output-format", "json",
+            "--system-prompt", system,
+            "--tools", "",  # text only: no commands, no files, no internet
+            "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
+            "--no-session-persistence",
+        ]
+        if fast:
+            cmd += ["--effort", "low"]
+        adapter = None
+        if schema is not None:
+            adapter = TypeAdapter(schema)  # pydantic turns the model into a JSON schema and validates the answer
+            inner = adapter.json_schema()
+            defs = inner.pop("$defs", None)  # #/$defs/... references must stay at the top level
+            wrapped = {"type": "object", "properties": {"result": inner}, "required": ["result"]}
+            if defs:
+                wrapped["$defs"] = defs
+            cmd += ["--json-schema", json.dumps(wrapped)]
+        started = time.monotonic()
+        proc = subprocess.run(
+            cmd, input=prompt, capture_output=True, text=True, encoding="utf-8",  # the prompt goes via stdin
+            timeout=self.timeout, cwd=self.workdir,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),  # no console window popping up
+        )
+        try:
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (IndexError, json.JSONDecodeError):
+            raise RuntimeError(f"unexpected output: {(proc.stderr or proc.stdout)[:300]}") from None
+        if data.get("is_error"):
+            raise RuntimeError(str(data.get("result") or data.get("api_error")))
+        log.info("Claude %s: %.1f s", model, time.monotonic() - started)
+        if adapter is None:
+            return (data.get("result") or "").strip()
+        structured = data.get("structured_output")
+        if structured is None:  # just in case: JSON inside the text answer
+            text = (data.get("result") or "").strip().removeprefix("```json").removesuffix("```")
+            structured = json.loads(text)
+        if isinstance(structured, dict) and "result" in structured:
+            structured = structured["result"]
+        return adapter.validate_python(structured)
+
+
+def make_llm(cfg) -> "LLM":
+    """Claude first (if enabled and installed), Gemini as the fallback."""
+    providers: list[Provider] = []
+    if cfg.use_claude:
+        exe = find_claude_cli(cfg.claude_cli)
+        if exe:
+            providers.append(ClaudeCLI(exe, cfg.claude_model, cfg.claude_fast_model))
+        else:
+            log.warning("Claude Code not found: working on Gemini only")
+    if cfg.gemini_key:
+        providers.append(GeminiProvider(cfg.gemini_key, cfg.gemini_models))
+    return LLM(providers)
+
+
+class LLM:
+    """Asks the providers in order: if the first one fails, the next one answers."""
+
+    def __init__(self, providers: list[Provider]):
+        self.providers = providers
+
+    def _generate(self, system: str, prompt: str, schema, temperature: float = 0.4, fast: bool = False):
+        """schema = a pydantic model -> a validated object; schema = None -> plain text."""
+        problems = []
+        for provider in self.providers:
+            try:
+                return provider.generate(system, prompt, schema, temperature, fast)
+            except Exception as exc:  # noqa: BLE001 - whatever went wrong, the next provider gets a chance
+                log.warning("%s did not answer (%s), trying the next one", provider.name, exc)
+                problems.append(f"{provider.name}: {exc}")
+        raise RuntimeError("No AI answered. " + "; ".join(problems) if problems else "No AI is configured")
 
     def summarize(self, projects: list[Project]) -> dict[int, Summary]:
         """One request for many projects at once, to save the free quota."""
@@ -160,4 +278,4 @@ class LLM:
             f"PROJECT:\n{_project_block(project)}\n\n"
             f"CONVERSATION SO FAR:\n{dialog or '(start)'}\n\nFREELANCER: {message}\nASSISTANT:"
         )
-        return self._generate(CHAT_PROMPT, prompt, None, temperature=0.5)
+        return self._generate(CHAT_PROMPT, prompt, None, temperature=0.5, fast=True)

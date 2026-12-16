@@ -12,9 +12,13 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
   Separate searches keep niche projects from being crowded out by popular categories.
 - **Each project is shown once**: seen projects are remembered in SQLite.
 - **Telegram cards**: title, budget (converted to USD), number of bids, client details, link.
-- **AI summaries in Ukrainian and English** (Google Gemini) with red flags such as vague scope
-  or unrealistic budget. The model returns structured JSON validated by pydantic.
-  If one model runs out of its free quota, the next one is used; without AI the card still arrives.
+- **AI summaries in Ukrainian and English** with red flags such as vague scope or unrealistic budget.
+  The model returns structured JSON validated by pydantic; without AI the card still arrives.
+- **Two AI providers with automatic fallback**: Claude is the main one, Google Gemini answers when
+  Claude fails (and Gemini itself falls back from model to model when one runs out of its free quota).
+  Each provider is a small class with one `generate()` method behind a common `Provider` interface,
+  so adding another one does not touch the rest of the code. Claude runs through Claude Code in
+  non-interactive mode (`claude -p`) with no tools, in an empty folder: it can only read the prompt and answer.
 - **Smart filtering and ordering**: only MetaTrader / TradingView / Bookmap projects,
   🔥 projects with few bids first (an early bid wins far more often),
   region priority by budget currency, low-priority projects arrive silently.
@@ -37,7 +41,7 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 ## How it works
 
 ```
-Freelancer API ──> filter & sort ──> Gemini summaries ──> Telegram cards
+Freelancer API ──> filter & sort ──> AI summaries ──────> Telegram cards
         │                                                     ▲
         └──────────── SQLite: seen projects ──────────────────┘
 ```
@@ -47,7 +51,7 @@ Freelancer API ──> filter & sort ──> Gemini summaries ──> Telegram c
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object |
 | `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, service values |
 | `agent/digest.py` | Filters, priorities and the HTML card |
-| `agent/llm.py` | AI summaries, bid drafts and project discussion: structured output, model fallback |
+| `agent/llm.py` | AI providers (Claude, Gemini) with fallback; summaries, bid drafts, discussion |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
 | `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |
 | `agent/config.py` | All settings from `.env` |
@@ -66,7 +70,9 @@ You need:
 - a Telegram bot token from @BotFather, added as an admin to a group with **Topics** turned on
   (a group, not a channel: in a channel the bot cannot tell who wrote a message, so text edits of drafts
   would not work). The bot needs the rights to manage topics and delete messages.
-- a free Gemini API key: https://aistudio.google.com/apikey
+- AI: [Claude Code](https://docs.claude.com/en/docs/claude-code) logged in to your Claude subscription
+  (or a token from `claude setup-token` in `CLAUDE_CODE_OAUTH_TOKEN`), and/or a free Gemini API key:
+  https://aistudio.google.com/apikey. One is enough; with both, Gemini is the fallback.
 
 Tokens are kept only in the local `.env` file, which is never committed.
 
@@ -77,6 +83,6 @@ following `examples/*.example.md`. Your own files are git-ignored.
 
 ```bash
 python main.py --ids     # find your chat ID and Telegram ID for .env
-python main.py --check   # verify all tokens without posting anything
+python main.py --check   # verify all tokens and each AI provider without posting anything
 python main.py           # start the agent
 ```

@@ -41,6 +41,11 @@ class Config:
     gemini_models: list[str] = field(
         default_factory=lambda: _list("GEMINI_MODELS", "gemini-3.5-flash,gemini-3.5-flash-lite,gemini-3.1-flash-lite")
     )
+    # Claude is the main AI (through Claude Code and your subscription); Gemini is the fallback
+    use_claude: bool = field(default_factory=lambda: _str("USE_CLAUDE", "true").lower() != "false")
+    claude_cli: str = field(default_factory=lambda: _str("CLAUDE_CLI"))  # empty = find it automatically
+    claude_model: str = field(default_factory=lambda: _str("CLAUDE_MODEL", "opus"))  # summaries and drafts
+    claude_fast_model: str = field(default_factory=lambda: _str("CLAUDE_FAST_MODEL", "sonnet"))  # discussion
     poll_minutes: int = field(default_factory=lambda: _int("POLL_MINUTES", 15))
     max_per_run: int = field(default_factory=lambda: _int("MAX_PER_RUN", 15))
     first_run_hours: float = field(default_factory=lambda: _float("FIRST_RUN_HOURS", 24))
@@ -85,6 +90,7 @@ class Config:
             "FREELANCER_TOKEN": self.freelancer_token,
             "TELEGRAM_BOT_TOKEN": self.telegram_token,
             "TELEGRAM_CHANNEL": self.telegram_channel,
-            "GEMINI_API_KEY": self.gemini_key,
         }
+        if not self.use_claude:  # without Claude, Gemini is the only AI and its key is required
+            required["GEMINI_API_KEY"] = self.gemini_key
         return [name for name, value in required.items() if not value]

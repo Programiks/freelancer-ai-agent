@@ -42,6 +42,18 @@ async def check(cfg: Config) -> None:
         chat = await bot.get_chat(cfg.telegram_channel)
     print(f"Telegram OK: bot @{bot_me.username}, posts go to \"{chat.title}\"")
 
+    from agent.llm import make_llm
+
+    llm = make_llm(cfg)
+    if not llm.providers:
+        print("AI: none configured (set USE_CLAUDE=true or GEMINI_API_KEY)")
+    for provider in llm.providers:  # ask every provider separately, in the order the agent uses them
+        try:
+            answer = await asyncio.to_thread(provider.generate, "Answer in one word.", "Say: ready", None, 0, True)
+            print(f"{provider.name} OK: {answer}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"{provider.name} NOT WORKING: {exc}")
+
 
 async def show_ids(cfg: Config) -> None:
     """Lists chats the bot was added to and people who wrote to it, with their IDs."""
