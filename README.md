@@ -1,5 +1,7 @@
 # Freelancer AI Agent
 
+[![tests](https://github.com/Programiks/freelancer-ai-agent/actions/workflows/tests.yml/badge.svg)](https://github.com/Programiks/freelancer-ai-agent/actions/workflows/tests.yml)
+
 A personal AI agent that watches Freelancer.com for new jobs that match my skills,
 summarizes them with AI and posts them to Telegram, so I can respond fast.
 I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
@@ -108,6 +110,7 @@ settings changed from the Agent tab, wishes, conversation <-> tab links
 | `agent/assistant.py` | The Agent tab: tool-calling loop, tool whitelist, typed settings whitelist |
 | `agent/clients.py` | Client conversations: polling Freelancer messages, a tab per conversation, draft replies |
 | `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |
+| `tests/` | pytest: filters and ordering, HTML escaping, bids-left simulation, agent guardrails, storage |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
 
 ## Setup
@@ -157,3 +160,16 @@ powershell -ExecutionPolicy Bypass -File .\install_autostart.ps1 -Remove  # remo
 
 The log is in `data/agent.log`. One bot token = one running agent: do not run two copies
 (for example, from two folders) with the same `TELEGRAM_BOT_TOKEN`.
+
+## Tests
+
+```bash
+pip install -r requirements-dev.txt
+python -m pytest
+```
+
+The tests cover the logic that decides things without calling any external service: which projects pass the
+filters and in what order, escaping of client text in Telegram HTML, the remaining-bids simulation,
+the guardrails of the Agent tab (unknown tools and settings are refused, a setting is only proposed),
+and the SQLite storage on a temporary database. GitHub Actions runs them on every push
+on Windows and Linux with Python 3.12 and 3.13.
