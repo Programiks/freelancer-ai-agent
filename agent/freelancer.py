@@ -104,6 +104,21 @@ class FreelancerClient:
             raise FreelancerError(f"{code}: {msg}")
         return data.get("result") or {}
 
+    def my_bids(self, user_id: int, since: int) -> list[dict]:
+        """My bids since `since` (including the ones placed on the website), newest first, with project data."""
+        data = self._request(
+            "GET",
+            "/projects/0.1/bids/",
+            params={"bidders[]": user_id, "from_time": since, "limit": 100, "project_details": "true"},
+        )
+        projects = data.get("projects") or {}
+        return [{**b, "project": projects.get(str(b["project_id"])) or {}} for b in data.get("bids") or []]
+
+    def membership(self) -> dict:
+        """The plan: bid_limit (max bids) and time_bid_refreshed (seconds until one bid comes back)."""
+        me = self._request("GET", "/users/0.1/self/", params={"membership_details": "true"})
+        return me.get("membership_package") or {}
+
     def get_self(self) -> dict:
         """Profile of the token owner, including skills (jobs)."""
         return self._request("GET", "/users/0.1/self/", params={"jobs": "true"})

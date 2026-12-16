@@ -65,6 +65,9 @@ class Config:
         ]
     )
 
+    # A typical winner bids this many minutes after the project is published (0 = do not compare).
+    # Worth measuring on your own history: open a few projects you lost and look at the winner's bid time.
+    winner_minutes: int = field(default_factory=lambda: _int("WINNER_MINUTES", 107))
     # Days the cards stay in the rejected tab before they are deleted (0 = never)
     rejected_keep_days: float = field(default_factory=lambda: _float("REJECTED_KEEP_DAYS", 3))
     # Delivery days for a bid draft when the project does not say (the AI may suggest another)

@@ -18,12 +18,19 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 
 **Telegram**
 - **Cards**: title, budget (converted to USD), number of bids, client details, link, AI summary.
-- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected.
+- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics.
   A card moves between tabs with its buttons; "💼 Ставка" moves the project to Bids and gives a link
   that jumps there (a bot cannot switch your tab itself). Rejected cards are deleted after a few days:
   Telegram does not let bots delete messages older than 48 hours, so the agent deletes and re-creates
   the whole tab instead. A plain channel or group without topics also works, as one stream.
-- **Owner-only control**: `/search`, `/status`, `/stop`; buttons pressed by anyone else are refused.
+- **Statistics tab** (`/stats` without tabs): one message, updated in place every 10 minutes:
+  projects shown / discussed / drafted / bid / bookmarked / rejected today, for 7 and 30 days;
+  all my bids from Freelancer (including the ones placed on the website) with won / open / lost marks;
+  and how fast I bid after a project appears, compared with a typical winner.
+- **Remaining bids**: Freelancer does not return this number, so the agent simulates it from the plan
+  (bid limit and refill time) and my bid history; if it drifts, I type the exact number from the website
+  once and the estimate continues from it. Shown under every draft, so I know if a bid is worth spending.
+- **Owner-only control**: `/search`, `/stats`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 **AI**
 - **Summaries in Ukrainian and English** with red flags such as vague scope or unrealistic budget.
@@ -60,7 +67,7 @@ Freelancer API ──> filter & sort ──> AI summary ──> Telegram card in
                                                         │
                     bid draft ──> owner edits ──> ✅ ──> bid placed on Freelancer
 
-SQLite keeps: seen projects, card status and message IDs, drafts, discussion history
+SQLite keeps: seen projects, card status and message IDs, drafts, discussion history, events for statistics
 ```
 
 | File | Role |
@@ -68,8 +75,9 @@ SQLite keeps: seen projects, card status and message IDs, drafts, discussion his
 | `main.py` | Entry point: start the bot, `--check` tokens and AI, `--ids` |
 | `agent/config.py` | All settings from `.env` |
 | `agent/freelancer.py` | API client; `Project` converts raw JSON into a clean object; placing bids |
-| `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, service values |
+| `agent/storage.py` | SQLite: seen projects, bid drafts, card status and message IDs, events, service values |
 | `agent/digest.py` | Filters, priorities, the HTML card and draft |
+| `agent/stats.py` | Statistics report and remaining-bids estimate (pure functions) |
 | `agent/llm.py` | AI providers (Claude, Gemini) with fallback; summaries, bid drafts, discussion, voice |
 | `agent/voice.py` | Local speech recognition (Whisper): Telegram ogg -> 16 kHz mono -> text |
 | `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |

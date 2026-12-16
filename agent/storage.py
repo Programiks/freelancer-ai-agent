@@ -31,6 +31,12 @@ CREATE TABLE IF NOT EXISTS marks (
     message_id INTEGER,                  -- the project's card in Telegram; 0 = removed for good
     updated_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS events (     -- for statistics: what happened to which project and when
+    ts INTEGER NOT NULL,
+    project_id INTEGER NOT NULL,
+    kind TEXT NOT NULL                   -- shown | talk | draft | bid | bookmarked | rejected
+);
+CREATE INDEX IF NOT EXISTS events_ts ON events (ts);
 CREATE TABLE IF NOT EXISTS meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -89,6 +95,24 @@ class Storage:
             [*fields.values(), int(time.time()), project_id],
         )
         self._db.commit()
+
+    # --- statistics ---
+    def log_event(self, project_id: int, kind: str) -> None:
+        self._db.execute(
+            "INSERT INTO events (ts, project_id, kind) VALUES (?, ?, ?)", (int(time.time()), project_id, kind)
+        )
+        self._db.commit()
+
+    def event_counts(self, since: int) -> dict[str, int]:
+        """How many different projects had each event since `since`; 'touched' = any action at all."""
+        rows = self._db.execute(
+            "SELECT kind, COUNT(DISTINCT project_id) n FROM events WHERE ts >= ? GROUP BY kind", (since,)
+        ).fetchall()
+        counts = {r["kind"]: r["n"] for r in rows}
+        counts["touched"] = self._db.execute(
+            "SELECT COUNT(DISTINCT project_id) FROM events WHERE ts >= ? AND kind != 'shown'", (since,)
+        ).fetchone()[0]
+        return counts
 
     # --- cards: status and Telegram message ---
     def set_message(self, project_id: int, message_id: int) -> None:

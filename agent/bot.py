@@ -26,7 +26,7 @@ from telegram.constants import ParseMode
 from telegram.error import BadRequest, TelegramError
 from telegram.ext import Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters
 
-from . import digest
+from . import digest, stats
 from .config import DATA_DIR, Config
 from .freelancer import FreelancerClient, FreelancerError, Project
 from .llm import make_llm
@@ -40,6 +40,7 @@ TOPICS = {  # key -> tab name
     "bids": "💼 Ставки",
     "bookmarks": "⭐ Закладки",
     "rejected": "❌ Відхилені",
+    "stats": "📊 Статистика",
 }
 HELP = (
     "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
@@ -48,13 +49,24 @@ HELP = (
     "Кнопки під карткою: 💼 Ставка · 💬 Обговорити · ⭐ Закладка · ❌ Відхилити.\n"
     "В обговоренні просто пишіть або надсилайте голосові: чи варто брати, скільки просити, що спитати в клієнта.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
-    "/search — шукати зараз · /status — стан агента · /stop — скасувати очікування правки"
+    "/search — шукати зараз · /stats — статистика і скільки ставок лишилось · /status — стан агента · "
+    "/stop — скасувати очікування правки"
 )
 PROMPTS = {  # what the bot asks after an edit button; the owner's next message is the answer
     "edit": "✏️ Надішліть новий текст заявки повністю.",
     "money": "💲 Надішліть суму і строк у днях, наприклад: 250 5",
     "regen": "🔄 Що змінити? Наприклад «коротше, наголоси на MT5», або «-», щоб просто переписати.",
+    "quota": "🎟 Скільки ставок зараз показує Freelancer (Insights → Bids)? Надішліть число, наприклад: 12",
 }
+
+
+def stats_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [[
+            InlineKeyboardButton("🔄 Оновити", callback_data="stats:0"),
+            InlineKeyboardButton("✏️ Виправити залишок", callback_data="quota:0"),
+        ]]
+    )
 MAX_TG = 4000  # Telegram's message limit is 4096
 
 
@@ -260,6 +272,55 @@ class Agent:
         log.info("Rejected tab: %d old cards removed", len(old))
         return len(old)
 
+    # ---------- statistics ----------
+    async def my_bids(self) -> list[dict]:
+        if self.self_id is None:
+            await self.load_skills()
+        since = int(time.time() - stats.QUOTA_HISTORY_DAYS * 86400)
+        return await asyncio.to_thread(self.fl.my_bids, self.self_id, since)
+
+    async def quota_line(self, bids: list[dict] | None = None) -> str:
+        """"🎟 Ставок лишилось: N з M · наступна через …" (empty if it cannot be calculated)."""
+        try:
+            bids = await self.my_bids() if bids is None else bids
+            package = await asyncio.to_thread(self.fl.membership)
+            saved = self.db.get_meta("quota_anchor")  # "12|1797275870": the number from the website and when
+            anchor = (int(saved.split("|")[0]), float(saved.split("|")[1])) if saved else None
+            now = time.time()
+            return stats.quota_line(stats.bid_quota(bids, package, now, anchor), now)
+        except FreelancerError as exc:  # statistics must never break a draft
+            log.warning("Remaining bids: %s", exc)
+            return ""
+
+    async def stats_text(self) -> str:
+        now = time.time()
+        counts = {
+            "today": self.db.event_counts(stats.day_start(now)),
+            "week": self.db.event_counts(int(now - 7 * 86400)),
+            "month": self.db.event_counts(int(now - 30 * 86400)),
+        }
+        bids = await self.my_bids()
+        return stats.build(counts, bids, now, await self.quota_line(bids), self.cfg.winner_minutes)
+
+    async def refresh_stats(self, bot) -> None:
+        """One message in "📊 Статистика" that is edited in place, not a new message every time."""
+        if not self.forum:
+            return
+        kw = dict(parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=stats_keyboard())
+        text = await self.stats_text()
+        saved = self.db.get_meta("stats_msg")
+        if saved:
+            try:
+                await bot.edit_message_text(text, chat_id=self.hub_id, message_id=int(saved), **kw)
+                return
+            except BadRequest as exc:
+                if "not modified" in str(exc).lower():  # nothing changed: Telegram refuses the same text
+                    return
+                log.info("Statistics: a new message (%s)", exc)  # the old one was deleted
+        kw.pop("disable_web_page_preview")  # send_to_tab sets it itself
+        msg = await self.send_to_tab(bot, "stats", text, disable_notification=True, **kw)
+        self.db.set_meta("stats_msg", str(msg.message_id))
+
     # ---------- discussion ----------
     def active_talk(self) -> int | None:
         """The project being discussed now (one at a time, so it is always clear what a message is about)."""
@@ -282,6 +343,7 @@ class Agent:
             other = await self.project(active)
             return f"Уже обговорюємо «{other.title[:80]}». Спочатку завершіть його кнопкою 🏁."
         self.set_active_talk(pid)
+        self.db.log_event(pid, "talk")
         await self.move_card(bot, card, pid, "talk")
         await self.say(
             bot, "talk", card.chat_id, _thread(card),
@@ -342,6 +404,7 @@ class Agent:
                 self.db.set_meta(f"post:{p.id}", digest.format_project(p, summaries.get(p.id), self.cfg))
                 try:
                     await self.post_card(bot, p.id, "new", notify=not low)  # low priority arrives silently
+                    self.db.log_event(p.id, "shown")
                     sent += 1
                 except TelegramError as exc:
                     log.warning("Project %s was not sent: %s", p.id, exc)
@@ -365,15 +428,17 @@ class Agent:
             )
         draft = await asyncio.to_thread(self.llm.draft_bid, p, self.cfg.default_bid_period, extra)
         self.db.save_draft(p.id, draft.amount, draft.period_days, draft.text, draft.note_uk)
+        self.db.log_event(p.id, "draft")
 
     async def draft_text(self, pid: int) -> str:
         p, d = await self.project(pid), self.db.get_draft(pid)
         return digest.format_draft(p, d["amount"], d["period"], d["text"], d["note"], d["status"])
 
     async def show_draft(self, bot, pid: int, chat_id: int, thread: int | None) -> None:
-        """In tab mode the draft always goes to "💼 Ставки"."""
+        """In tab mode the draft always goes to "💼 Ставки". Below it: how many bids are left."""
+        text, quota = await self.draft_text(pid), await self.quota_line()
         await self.say(
-            bot, "bids", chat_id, thread, await self.draft_text(pid),
+            bot, "bids", chat_id, thread, f"{text}\n\n{quota}" if quota else text,
             parse_mode=ParseMode.HTML, reply_markup=draft_keyboard(pid),
         )
 
@@ -391,6 +456,7 @@ class Agent:
     async def after_bid_sent(self, bot, pid: int) -> None:
         """The bid is placed: the project lives only in "💼 Ставки", its card elsewhere is removed."""
         self.db.set_status(pid, "bid")
+        self.db.log_event(pid, "bid")
         self.db.set_meta(f"talk:{pid}", "")  # the discussion has done its job
         if not self.forum or self.db.get_meta(f"place:{pid}") == "bids":
             return
@@ -401,9 +467,21 @@ class Agent:
             self.db.drop_card(pid)
 
     async def apply_pending(self, bot, chat_id: int, thread: int | None, text: str) -> None:
-        """The owner's answer after ✏️ / 💲 / 🔄."""
+        """The owner's answer after ✏️ / 💲 / 🔄 / 🎟."""
         action, pid = self.pending
         self.pending = None
+        if action == "quota":
+            nums = re.findall(r"\d+", text)
+            if not nums:
+                self.pending = (action, pid)
+                await bot.send_message(chat_id, "Не бачу числа. Надішліть, наприклад: 12", message_thread_id=thread)
+                return
+            # the exact number from the website and when it was true: the estimate continues from here
+            self.db.set_meta("quota_anchor", f"{int(nums[0])}|{time.time()}")
+            await bot.send_message(chat_id, "Запам'ятав ✅\n" + await self.quota_line(), message_thread_id=thread,
+                                   parse_mode=ParseMode.HTML)
+            await self.refresh_stats(bot)
+            return
         d = self.db.get_draft(pid)
         if not d or d["status"] != "draft":
             await bot.send_message(chat_id, "Ця чернетка вже неактивна.", message_thread_id=thread)
@@ -452,6 +530,20 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     await update.effective_message.reply_text(text)
 
 
+async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """The report right here (in tab mode it is also kept up to date in "📊 Статистика")."""
+    agent = _agent(context)
+    if not _is_owner(agent, update):
+        return
+    try:
+        text = await agent.stats_text()
+    except FreelancerError as exc:
+        text = f"Помилка: {exc}"
+    await update.effective_message.reply_text(
+        text, parse_mode=ParseMode.HTML, disable_web_page_preview=True, reply_markup=stats_keyboard()
+    )
+
+
 async def cmd_search(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     if not _is_owner(agent, update):  # only the owner may control the bot
@@ -486,7 +578,8 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     query = update.callback_query
     m = re.fullmatch(
-        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew):(\d+)", query.data or ""
+        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew|stats|quota):(\d+)",
+        query.data or "",
     )
     if not m:
         await query.answer()
@@ -539,7 +632,11 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await query.edit_message_text(  # the draft turns into "✅ Ставку подано" without buttons
                 await agent.draft_text(pid), parse_mode=ParseMode.HTML, disable_web_page_preview=True
             )
-            await bot.send_message(chat_id, result, message_thread_id=thread)
+            quota = await agent.quota_line() if "✅" in result else ""
+            await bot.send_message(chat_id, f"{result}\n{quota}".strip(), message_thread_id=thread,
+                                   parse_mode=ParseMode.HTML)
+            if "✅" in result:
+                await agent.refresh_stats(bot)
 
         elif action == "cancel":
             agent.db.update_draft(pid, status="cancelled")
@@ -558,13 +655,18 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
                     await agent.draft_text(pid), parse_mode=ParseMode.HTML, disable_web_page_preview=True
                 )
 
-        elif action in ("edit", "money", "regen"):  # wait for the owner's next message
+        elif action == "stats":
+            await query.answer("Оновлюю…")
+            await agent.refresh_stats(bot)
+
+        elif action in ("edit", "money", "regen", "quota"):  # wait for the owner's next message
             agent.pending = (action, pid)
             await query.answer()
             await bot.send_message(chat_id, PROMPTS[action], message_thread_id=thread)
 
         elif action == "rej":
             agent.db.set_status(pid, "rejected")
+            agent.db.log_event(pid, "rejected")
             await query.answer("Відхилено" + (" → «❌ Відхилені»" if agent.forum else ""))
             await agent.move_card(bot, msg, pid, "rejected")
 
@@ -591,12 +693,15 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         elif action in ("endfav", "endrej", "endnew"):
             place = {"endfav": "bookmarks", "endrej": "rejected", "endnew": "new"}[action]
             agent.db.set_status(pid, {"bookmarks": "bookmarked", "rejected": "rejected", "new": ""}[place])
+            if place != "new":
+                agent.db.log_event(pid, {"bookmarks": "bookmarked", "rejected": "rejected"}[place])
             await query.answer("Готово")
             await agent.end_talk(bot, pid, place)
             await query.edit_message_text(f"🏁 Обговорення завершено → {TOPICS[place]}. Можна брати наступний проєкт.")
 
         elif action == "fav":
             agent.db.set_status(pid, "bookmarked")
+            agent.db.log_event(pid, "bookmarked")
             await query.answer("⭐ Додано в закладки")
             await agent.move_card(bot, msg, pid, "bookmarks")
 
@@ -677,6 +782,13 @@ async def scheduled_search(context: ContextTypes.DEFAULT_TYPE) -> None:
         agent.last_run = f"помилка: {exc}"
 
 
+async def scheduled_stats(context: ContextTypes.DEFAULT_TYPE) -> None:
+    try:
+        await _agent(context).refresh_stats(context.bot)
+    except (FreelancerError, TelegramError) as exc:
+        log.error("Statistics were not updated: %s", exc)
+
+
 async def scheduled_cleanup(context: ContextTypes.DEFAULT_TYPE) -> None:
     try:
         await _agent(context).cleanup_rejected(context.bot)
@@ -696,9 +808,11 @@ def build_app(cfg: Config) -> Application:
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("status", cmd_status))
     app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("stats", cmd_stats))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.job_queue.run_repeating(scheduled_search, interval=cfg.poll_minutes * 60, first=10)
     app.job_queue.run_repeating(scheduled_cleanup, interval=3600, first=60)  # every hour
+    app.job_queue.run_repeating(scheduled_stats, interval=600, first=30)  # every 10 minutes
     return app
