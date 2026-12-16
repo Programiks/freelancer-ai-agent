@@ -77,6 +77,11 @@ class Storage:
         )
         self._db.commit()
 
+    def forget(self, ids: set[int]) -> None:
+        """Make projects "unseen" again (their card could not be posted)."""
+        self._db.executemany("DELETE FROM projects WHERE id = ?", [(i,) for i in ids])
+        self._db.commit()
+
     def get_project(self, project_id: int) -> Project | None:
         row = self._db.execute("SELECT data FROM projects WHERE id = ?", (project_id,)).fetchone()
         return Project(**json.loads(row["data"])) if row else None

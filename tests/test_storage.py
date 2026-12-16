@@ -43,3 +43,11 @@ def test_cards_and_chats(tmp_path):
     assert db.chat_by_topic(9)["thread_id"] == 42
     db.set_meta("k", "v")
     assert db.get_meta("k") == "v"
+
+
+def test_forget_makes_a_project_new_again(tmp_path):
+    db = Storage(tmp_path / "agent.db")
+    a = make_project(id=1)
+    db.mark_seen([a])
+    db.forget({1})
+    assert db.unseen([a]) == [a]  # a card that failed to post comes back on the next search

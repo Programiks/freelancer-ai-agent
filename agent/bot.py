@@ -250,7 +250,11 @@ class Agent:
             return None
         if key == "new":
             # "New" lives in the group's built-in General topic: it cannot be deleted, so we rename it once
-            if self.db.get_meta("general_ready") != "1":
+            if self.db.get_meta("general_ready") not in ("1", "2"):
+                # General may be closed or hidden in the group settings: then the cards would not show
+                for call in (bot.reopen_general_forum_topic, bot.unhide_general_forum_topic):
+                    with contextlib.suppress(TelegramError):
+                        await call(self.hub_id)
                 with contextlib.suppress(TelegramError):
                     await bot.edit_general_forum_topic(self.hub_id, TOPICS["new"])
                 self.db.set_meta("general_ready", "1")
@@ -478,17 +482,25 @@ class Agent:
             # all new projects count as seen, even filtered out ones: they will not come back.
             # Saved before posting, because the buttons need the project from the database.
             self.db.mark_seen(new)
-            sent = 0
+            sent, failed = 0, set()
             for p in chosen:
                 low = digest.is_low_priority(p, self.cfg) and not digest.is_hot(p, self.cfg)
                 self.db.set_meta(f"post:{p.id}", digest.format_project(p, summaries.get(p.id), self.cfg))
-                try:
-                    await self.post_card(bot, p.id, "new", notify=not low)  # low priority arrives silently
-                    self.db.log_event(p.id, "shown")
-                    sent += 1
-                except TelegramError as exc:
-                    log.warning("Project %s was not sent: %s", p.id, exc)
+                for attempt in range(3):  # a network hiccup must not lose a project
+                    try:
+                        await self.post_card(bot, p.id, "new", notify=not low)  # low priority arrives silently
+                        self.db.log_event(p.id, "shown")
+                        sent += 1
+                        break
+                    except TelegramError as exc:
+                        log.warning("Project %s, attempt %d: %s", p.id, attempt + 1, exc)
+                        await asyncio.sleep(5)
+                else:
+                    failed.add(p.id)
                 await asyncio.sleep(1.5)  # Telegram limits how fast a bot may post to one chat
+            if failed:  # not seen after all: the next search tries them again
+                self.db.forget(failed)
+                log.error("%d project(s) were not sent, will retry on the next search", len(failed))
 
             self.db.set_meta("initialized", "1")
             self.last_run = f"знайдено {len(projects)}, нових {len(new)}, надіслано {sent}"
