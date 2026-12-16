@@ -5,6 +5,9 @@ Main mode is a group with topics (tabs):
 A card moves between tabs with its buttons. A plain channel or a group without topics also works:
 then everything goes into one stream and only the buttons change.
 
+Agent tab: "🤖 Агент" - talk to the agent in plain words (reports, pause, settings, wishes);
+the AI acts through a fixed list of tools, see assistant.py.
+
 Discussion: "💬 Обговорити" -> the card moves to "💬 Обговорення" and every message there is a question
 to the AI about that project (one project at a time) -> "🏁 Завершити" -> bookmark / reject / back to new.
 
@@ -19,6 +22,7 @@ import json
 import logging
 import re
 import time
+from dataclasses import replace
 from html import escape
 
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Message, Update
@@ -29,6 +33,7 @@ from telegram.ext import Application, CallbackQueryHandler, CommandHandler, Cont
 from . import digest, stats
 from .config import DATA_DIR, Config
 from .freelancer import FreelancerClient, FreelancerError, Project
+from .assistant import SETTINGS, Assistant, show_value
 from .llm import make_llm
 from .storage import Storage
 
@@ -41,16 +46,29 @@ TOPICS = {  # key -> tab name
     "bookmarks": "⭐ Закладки",
     "rejected": "❌ Відхилені",
     "stats": "📊 Статистика",
+    "agent": "🤖 Агент",
 }
 HELP = (
     "Я шукаю нові проєкти MetaTrader 4/5, TradingView і Bookmap на Freelancer.com "
     "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
-    "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі).\n"
+    "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі) · "
+    "📊 Статистика · 🤖 Агент (пишіть агенту що завгодно: звіти, пауза, налаштування, побажання).\n"
     "Кнопки під карткою: 💼 Ставка · 💬 Обговорити · ⭐ Закладка · ❌ Відхилити.\n"
     "В обговоренні просто пишіть або надсилайте голосові: чи варто брати, скільки просити, що спитати в клієнта.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
     "/search — шукати зараз · /stats — статистика і скільки ставок лишилось · /status — стан агента · "
     "/stop — скасувати очікування правки"
+)
+AGENT_HELLO = (
+    "🤖 Привіт! Це пульт керування агентом. Пишіть або говоріть звичайними словами, наприклад:\n\n"
+    "- «зроби звіт за тиждень»\n"
+    "- «переглянь мої останні ставки: де є шанс?»\n"
+    "- «у мене лишилось 47 ставок»\n"
+    "- «шукай кожні 10 хвилин» або «мінімальний бюджет 50 доларів»\n"
+    "- «постав пошук на паузу до ранку»\n"
+    "- «запам'ятай: у заявках завжди згадуй досвід з MT5»\n\n"
+    "Налаштування змінюю тільки після вашої кнопки ✅. Ставки — лише через картки, як і раніше.\n"
+    "Якщо попросите те, чого я ще не вмію, запишу це як ідею для доопрацювання."
 )
 PROMPTS = {  # what the bot asks after an edit button; the owner's next message is the answer
     "edit": "✏️ Надішліть новий текст заявки повністю.",
@@ -134,9 +152,12 @@ class Agent:
     """Everything the bot needs in one place: settings, Freelancer client, AI and the database."""
 
     def __init__(self, cfg: Config):
-        self.cfg = cfg
         self.fl = FreelancerClient(cfg.freelancer_token)
         self.db = Storage(DATA_DIR / "agent.db")
+        self.cfg = self._with_overrides(cfg)  # .env + what was changed in the "🤖 Агент" tab
+        self.assistant = Assistant(self)
+        self.proposals: dict[int, tuple[str, object]] = {}  # settings changes waiting for ✅ / ❌
+        self.job_queue = None  # to reschedule the search when its interval changes
         self.llm = make_llm(cfg)  # Claude first, Gemini as the fallback
         self.skills: list[int] = []
         self.self_id: int | None = None  # my Freelancer user ID: needed to place bids
@@ -147,6 +168,55 @@ class Agent:
         self._lock = asyncio.Lock()  # two searches at once would post the same project twice
         self._topic_lock = asyncio.Lock()  # two cards at once must not create the same tab twice
 
+    # ---------- settings from the "🤖 Агент" tab ----------
+    def _overrides(self) -> dict:
+        raw = self.db.get_meta("settings")
+        return {k: v for k, v in (json.loads(raw) if raw else {}).items() if k in SETTINGS}
+
+    def _with_overrides(self, cfg: Config) -> Config:
+        # Config is frozen (immutable): replace() makes a new copy with the changed fields
+        return replace(cfg, **self._overrides())
+
+    def apply_setting(self, name: str, value) -> None:
+        """Called only after the owner pressed ✅. Saved in the database, so a restart keeps it."""
+        self.db.set_meta("settings", json.dumps(self._overrides() | {name: value}, ensure_ascii=False))
+        self.cfg = replace(self.cfg, **{name: value})
+        log.info("Setting changed: %s = %s", name, value)
+        if name == "poll_minutes" and self.job_queue:  # the timer has to be re-created with the new interval
+            for job in self.job_queue.get_jobs_by_name("search"):
+                job.schedule_removal()
+            self.job_queue.run_repeating(scheduled_search, interval=value * 60, first=value * 60, name="search")
+
+    def wishes(self) -> list[str]:
+        raw = self.db.get_meta("wishes")
+        return json.loads(raw) if raw else []
+
+    def paused_until(self) -> int | None:
+        """None = search runs; 0 = paused until resumed; otherwise paused until this time."""
+        raw = self.db.get_meta("paused_until")
+        if not raw:
+            return None
+        until = int(raw)
+        if until and until <= time.time():  # the pause is over
+            self.db.set_meta("paused_until", "")
+            return None
+        return until
+
+    async def assistant_turn(self, bot, chat_id: int, thread: int | None, text: str) -> None:
+        """A message in the "🤖 Агент" tab: the answer, plus a ✅ / ❌ pair for every proposed change."""
+        await bot.send_chat_action(chat_id, "typing", message_thread_id=thread)
+        answer, proposals = await self.assistant.reply(bot, text)
+        rows = []
+        for name, value in proposals:
+            key = int(time.time() * 1000) % 1_000_000_000 + len(self.proposals)  # a unique number for the button
+            self.proposals[key] = (name, value)
+            rows.append([
+                InlineKeyboardButton(f"✅ {SETTINGS[name].title}: {show_value(value)}"[:60], callback_data=f"aset:{key}"),
+                InlineKeyboardButton("❌", callback_data=f"ano:{key}"),
+            ])
+        await self.say(bot, "agent", chat_id, thread, answer,
+                       reply_markup=InlineKeyboardMarkup(rows) if rows else None)
+
     # ---------- start ----------
     async def setup(self, bot) -> None:
         chat = await bot.get_chat(self.cfg.telegram_channel)
@@ -156,6 +226,9 @@ class Agent:
         if self.forum:
             for key in TOPICS:
                 await self.topic(bot, key)
+            if not self.db.get_meta("agent_hello"):  # a short guide, once
+                await self.send_to_tab(bot, "agent", AGENT_HELLO)
+                self.db.set_meta("agent_hello", "1")
 
     async def load_skills(self) -> None:
         # httpx is synchronous: run it in a thread so the bot keeps answering meanwhile
@@ -356,6 +429,7 @@ class Agent:
         p = await self.project(pid)
         history = self.talk_history(pid)
         await bot.send_chat_action(chat_id, "typing", message_thread_id=thread)
+        self.llm.wishes = self.wishes()
         answer = await asyncio.to_thread(self.llm.chat, p, history, text)
         history += [["me", text], ["ai", answer]]
         self.db.set_meta(f"talk:{pid}", json.dumps(history[-30:], ensure_ascii=False))
@@ -426,6 +500,7 @@ class Agent:
             extra = (extra + "\n\n" if extra else "") + "Take into account our discussion of this project:\n" + "\n".join(
                 f"{'FREELANCER' if role == 'me' else 'ASSISTANT'}: {text}" for role, text in history[-8:]
             )
+        self.llm.wishes = self.wishes()
         draft = await asyncio.to_thread(self.llm.draft_bid, p, self.cfg.default_bid_period, extra)
         self.db.save_draft(p.id, draft.amount, draft.period_days, draft.text, draft.note_uk)
         self.db.log_event(p.id, "draft")
@@ -578,7 +653,7 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     query = update.callback_query
     m = re.fullmatch(
-        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew|stats|quota):(\d+)",
+        r"(bid|send|edit|money|regen|cancel|rej|unrej|fav|unfav|talk|end|endfav|endrej|endnew|stats|quota|aset|ano):(\d+)",
         query.data or "",
     )
     if not m:
@@ -592,6 +667,28 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat_id, thread = msg.chat_id, _thread(msg)
     bot = context.bot
     try:
+        if action in ("aset", "ano"):
+            proposal = agent.proposals.pop(pid, None)
+            if proposal is None:  # e.g. the bot was restarted: pending proposals live in memory only
+                await query.answer("Ця пропозиція вже неактуальна.", show_alert=True)
+                return
+            name, value = proposal
+            if action == "aset":
+                agent.apply_setting(name, value)
+                await query.answer("Змінено ✅")
+                note = f"✅ Змінено: {SETTINGS[name].title} → {show_value(value)}"
+            else:
+                await query.answer("Скасовано")
+                note = f"❌ Не змінюю: {SETTINGS[name].title}"
+            agent.assistant.remember("ai", note)  # so the AI knows in the next answer what was confirmed
+            await bot.send_message(chat_id, note, message_thread_id=thread, disable_notification=True)
+            # remove the pressed pair of buttons, keep the others
+            rows = [r for r in (msg.reply_markup.inline_keyboard if msg.reply_markup else [])
+                    if not any(b.callback_data in (f"aset:{pid}", f"ano:{pid}") for b in r)]
+            with contextlib.suppress(TelegramError):
+                await query.edit_message_reply_markup(InlineKeyboardMarkup(rows) if rows else None)
+            return
+
         if action == "bid":
             d = agent.db.get_draft(pid)
             if d and d["status"] == "sent":
@@ -713,33 +810,39 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("Telegram: %s", exc)
 
 
-async def _expects_input(agent: Agent, bot, msg: Message) -> bool:
-    """Is the bot waiting for the owner's words here: an edit answer, or a question in the discussion?
-    Anything else (your own notes in other tabs) is ignored."""
+async def _route(agent: Agent, bot, msg: Message) -> str | None:
+    """Who should get the owner's words: "pending" (an edit answer), "talk" (the discussion),
+    "agent" (the "🤖 Агент" tab) or None (your own notes in other tabs are ignored)."""
     if agent.pending is not None:
-        return True
-    if agent.active_talk() is None:
-        return False
-    # with tabs, only messages in "💬 Обговорення" are questions
-    return not agent.forum or _thread(msg) == await agent.topic(bot, "talk")
+        return "pending"
+    if not agent.forum:  # one stream: the discussion if there is one, otherwise the agent
+        return "talk" if agent.active_talk() else "agent"
+    thread = _thread(msg)
+    if thread == await agent.topic(bot, "agent"):
+        return "agent"
+    if thread == await agent.topic(bot, "talk") and agent.active_talk():
+        return "talk"
+    return None
 
 
-async def _handle_owner_text(agent: Agent, bot, msg: Message, text: str) -> None:
+async def _handle_owner_text(agent: Agent, bot, msg: Message, text: str, route: str) -> None:
     """The same path for typed and spoken words."""
     thread = _thread(msg)
-    if agent.pending is not None:
+    if route == "pending":
         await agent.apply_pending(bot, msg.chat_id, thread, text)
-    else:
+    elif route == "talk":
         await agent.discuss(bot, agent.active_talk(), msg.chat_id, thread, text)
+    else:
+        await agent.assistant_turn(bot, msg.chat_id, thread, text)
 
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     msg = update.effective_message
-    if not _is_owner(agent, update) or not await _expects_input(agent, context.bot, msg):
+    if not _is_owner(agent, update) or not (route := await _route(agent, context.bot, msg)):
         return
     try:
-        await _handle_owner_text(agent, context.bot, msg, msg.text.strip())
+        await _handle_owner_text(agent, context.bot, msg, msg.text.strip(), route)
     except RuntimeError as exc:  # the AI did not answer
         await msg.reply_text(f"❌ {exc}")
 
@@ -749,7 +852,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
     msg = update.effective_message
     # check first: there is no point in downloading and transcribing a voice note nobody waits for
-    if not _is_owner(agent, update) or not await _expects_input(agent, context.bot, msg):
+    if not _is_owner(agent, update) or not (route := await _route(agent, context.bot, msg)):
         return
     media = msg.voice or msg.audio
     try:
@@ -760,7 +863,7 @@ async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
             await msg.reply_text("🎙 Не розібрав голосове, спробуйте ще раз або текстом.")
             return
         await msg.reply_text(f"🎙 «{text}»")  # show what was heard, so a mistake is visible at once
-        await _handle_owner_text(agent, context.bot, msg, text)
+        await _handle_owner_text(agent, context.bot, msg, text, route)
     except RuntimeError as exc:
         await msg.reply_text(f"❌ {exc}")
     except TelegramError as exc:
@@ -775,6 +878,8 @@ async def _delete_later(context: ContextTypes.DEFAULT_TYPE) -> None:
 
 async def scheduled_search(context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
+    if agent.paused_until() is not None:  # paused from the "🤖 Агент" tab
+        return
     try:
         await agent.search(context.bot)
     except (FreelancerError, TelegramError) as exc:  # a failed run must not stop the schedule
@@ -804,6 +909,7 @@ def build_app(cfg: Config) -> Application:
 
     app = Application.builder().token(cfg.telegram_token).post_init(post_init).build()
     app.bot_data["agent"] = agent
+    agent.job_queue = app.job_queue
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("search", cmd_search))
     app.add_handler(CommandHandler("status", cmd_status))
@@ -812,7 +918,8 @@ def build_app(cfg: Config) -> Application:
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
     app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
-    app.job_queue.run_repeating(scheduled_search, interval=cfg.poll_minutes * 60, first=10)
+    # the interval comes from agent.cfg: it may have been changed in the "🤖 Агент" tab
+    app.job_queue.run_repeating(scheduled_search, interval=agent.cfg.poll_minutes * 60, first=10, name="search")
     app.job_queue.run_repeating(scheduled_cleanup, interval=3600, first=60)  # every hour
     app.job_queue.run_repeating(scheduled_stats, interval=600, first=30)  # every 10 minutes
     return app

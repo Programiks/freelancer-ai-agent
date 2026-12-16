@@ -135,6 +135,27 @@ class Storage:
         row = self._db.execute("SELECT message_id FROM marks WHERE project_id = ?", (project_id,)).fetchone()
         return row["message_id"] if row else None
 
+    def get_status(self, project_id: int) -> str:
+        row = self._db.execute("SELECT status FROM marks WHERE project_id = ?", (project_id,)).fetchone()
+        return row["status"] if row else ""
+
+    def projects_by_status(self, status: str, limit: int) -> list[tuple[Project, str, int]]:
+        """Projects with a card: new | bookmarked | rejected | bid | all, newest first."""
+        where = {"all": "", "new": "AND m.status = ''"}.get(status, "AND m.status = ?")
+        args = [] if status in ("all", "new") else [status]
+        rows = self._db.execute(
+            f"""SELECT p.data, m.status, m.updated_at FROM marks m JOIN projects p ON p.id = m.project_id
+               WHERE m.message_id IS NOT NULL {where} ORDER BY m.updated_at DESC LIMIT ?""",
+            [*args, limit],
+        ).fetchall()
+        return [(Project(**json.loads(r["data"])), r["status"], r["updated_at"]) for r in rows]
+
+    def count_by_status(self) -> dict[str, int]:
+        rows = self._db.execute(
+            "SELECT status, COUNT(*) n FROM marks WHERE message_id IS NOT NULL GROUP BY status"
+        ).fetchall()
+        return {(r["status"] or "new"): r["n"] for r in rows}
+
     def rejected_cards(self) -> list[tuple[int, int, int]]:
         """Cards in the rejected tab: (project_id, message_id, when rejected)."""
         rows = self._db.execute(

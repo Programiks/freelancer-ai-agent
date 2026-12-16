@@ -241,6 +241,16 @@ class LLM:
     def __init__(self, providers: list[Provider], whisper=None):
         self.providers = providers
         self.whisper = whisper
+        self.wishes: list[str] = []  # the owner's standing preferences from the "🤖 Агент" tab
+
+    def _wishes_block(self) -> str:
+        if not self.wishes:
+            return ""
+        return "\n\nOWNER'S STANDING PREFERENCES (follow them):\n" + "\n".join(f"- {w}" for w in self.wishes)
+
+    def ask(self, system: str, prompt: str, schema=None):
+        """A free-form request (the "🤖 Агент" tab): the quicker model, speed matters in a conversation."""
+        return self._generate(system, prompt, schema, fast=True)
 
     def _generate(self, system: str, prompt: str, schema, temperature: float = 0.4, fast: bool = False):
         """schema = a pydantic model -> a validated object; schema = None -> plain text."""
@@ -294,7 +304,7 @@ class LLM:
         prompt = (
             f"FREELANCER'S MATERIALS AND EXAMPLE PROPOSALS:\n{examples}\n\n"
             f"PROJECT:\n{_project_block(project)}\n\n"
-            f"Default delivery period if unclear: {default_period} days."
+            f"Default delivery period if unclear: {default_period} days.{self._wishes_block()}"
         )
         if extra:
             prompt += f"\n\nADDITIONAL INSTRUCTIONS FROM THE FREELANCER:\n{extra}"
@@ -307,7 +317,7 @@ class LLM:
         the freelancer's materials, the project and the conversation so far ([role, text] pairs)."""
         dialog = "\n\n".join(f"{'FREELANCER' if role == 'me' else 'ASSISTANT'}: {text}" for role, text in history[-12:])
         prompt = (
-            f"ABOUT THE FREELANCER:\n{load_examples() or '(no materials)'}\n\n"
+            f"ABOUT THE FREELANCER:\n{load_examples() or '(no materials)'}{self._wishes_block()}\n\n"
             f"PROJECT:\n{_project_block(project)}\n\n"
             f"CONVERSATION SO FAR:\n{dialog or '(start)'}\n\nFREELANCER: {message}\nASSISTANT:"
         )

@@ -18,7 +18,7 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 
 **Telegram**
 - **Cards**: title, budget (converted to USD), number of bids, client details, link, AI summary.
-- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics.
+- **Tabs in a group with topics**: 🆕 New · 💬 Discussion · 💼 Bids · ⭐ Bookmarks · ❌ Rejected · 📊 Statistics · 🤖 Agent.
   A card moves between tabs with its buttons; "💼 Ставка" moves the project to Bids and gives a link
   that jumps there (a bot cannot switch your tab itself). Rejected cards are deleted after a few days:
   Telegram does not let bots delete messages older than 48 hours, so the agent deletes and re-creates
@@ -33,6 +33,14 @@ I use it for MetaTrader 4/5, TradingView and Bookmap development projects.
 - **Owner-only control**: `/search`, `/stats`, `/status`, `/stop`; buttons pressed by anyone else are refused.
 
 **AI**
+- **An agent you can talk to** (the 🤖 Agent tab, text or voice): "report for the week", "which of my
+  recent bids still have a chance?", "pause the search until morning", "minimum budget $50",
+  "always mention my MT5 experience in proposals". This is an agent loop with tool calling: the model
+  answers with structured JSON (`say` + `calls`), the code runs the requested tools from a fixed whitelist
+  (statistics, my bids, projects, search now, pause / resume, settings, wishes), sends the results back,
+  and repeats (at most 4 rounds) until the final answer. Guardrails: the AI cannot place bids at all;
+  a settings change is only a proposal with a "✅" button, validated against a typed whitelist; it may only
+  report what a tool returned; ideas it cannot do yet are saved as feature requests instead of being faked.
 - **Summaries in Ukrainian and English** with red flags such as vague scope or unrealistic budget.
   The model returns structured JSON validated by pydantic; without AI the card still arrives.
 - **Bid drafts with human-in-the-loop**: "💼 Ставка" makes the AI write a proposal in my own style
@@ -67,7 +75,10 @@ Freelancer API ──> filter & sort ──> AI summary ──> Telegram card in
                                                         │
                     bid draft ──> owner edits ──> ✅ ──> bid placed on Freelancer
 
-SQLite keeps: seen projects, card status and message IDs, drafts, discussion history, events for statistics
+owner in 🤖 Agent ──> AI ──> tool calls (stats, bids, pause, settings…) ──> results ──> AI ──> answer + ✅ buttons
+
+SQLite keeps: seen projects, card status and message IDs, drafts, discussion history, events for statistics,
+settings changed from the Agent tab, wishes
 ```
 
 | File | Role |
@@ -80,6 +91,7 @@ SQLite keeps: seen projects, card status and message IDs, drafts, discussion his
 | `agent/stats.py` | Statistics report and remaining-bids estimate (pure functions) |
 | `agent/llm.py` | AI providers (Claude, Gemini) with fallback; summaries, bid drafts, discussion, voice |
 | `agent/voice.py` | Local speech recognition (Whisper): Telegram ogg -> 16 kHz mono -> text |
+| `agent/assistant.py` | The Agent tab: tool-calling loop, tool whitelist, typed settings whitelist |
 | `agent/bot.py` | Telegram bot: tabs, card buttons, discussion, bid drafts, scheduled search and cleanup |
 | `examples/` | About me + example proposals the drafts imitate (real ones stay local) |
 
