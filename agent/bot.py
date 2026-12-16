@@ -46,7 +46,7 @@ HELP = (
     "з коротким резюме українською й англійською. Кожен проєкт показую один раз.\n\n"
     "Вкладки: 🆕 Нові · 💬 Обговорення · 💼 Ставки · ⭐ Закладки · ❌ Відхилені (видаляються самі).\n"
     "Кнопки під карткою: 💼 Ставка · 💬 Обговорити · ⭐ Закладка · ❌ Відхилити.\n"
-    "В обговоренні просто пишіть питання: чи варто брати, скільки просити, що спитати в клієнта.\n"
+    "В обговоренні просто пишіть або надсилайте голосові: чи варто брати, скільки просити, що спитати в клієнта.\n"
     "Ставку подаю тільки після вашого «✅ Надіслати ставку».\n\n"
     "/search — шукати зараз · /status — стан агента · /stop — скасувати очікування правки"
 )
@@ -608,26 +608,58 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         log.error("Telegram: %s", exc)
 
 
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """A plain message is either the answer to an edit button, or a question in the discussion.
+async def _expects_input(agent: Agent, bot, msg: Message) -> bool:
+    """Is the bot waiting for the owner's words here: an edit answer, or a question in the discussion?
     Anything else (your own notes in other tabs) is ignored."""
+    if agent.pending is not None:
+        return True
+    if agent.active_talk() is None:
+        return False
+    # with tabs, only messages in "💬 Обговорення" are questions
+    return not agent.forum or _thread(msg) == await agent.topic(bot, "talk")
+
+
+async def _handle_owner_text(agent: Agent, bot, msg: Message, text: str) -> None:
+    """The same path for typed and spoken words."""
+    thread = _thread(msg)
+    if agent.pending is not None:
+        await agent.apply_pending(bot, msg.chat_id, thread, text)
+    else:
+        await agent.discuss(bot, agent.active_talk(), msg.chat_id, thread, text)
+
+
+async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     agent = _agent(context)
-    if not _is_owner(agent, update):
-        return
     msg = update.effective_message
-    thread, text = _thread(msg), msg.text.strip()
+    if not _is_owner(agent, update) or not await _expects_input(agent, context.bot, msg):
+        return
     try:
-        if agent.pending is not None:
-            await agent.apply_pending(context.bot, msg.chat_id, thread, text)
-            return
-        pid = agent.active_talk()
-        if pid is None:
-            return
-        if agent.forum and thread != await agent.topic(context.bot, "talk"):
-            return  # with tabs, only messages in "💬 Обговорення" are questions
-        await agent.discuss(context.bot, pid, msg.chat_id, thread, text)
+        await _handle_owner_text(agent, context.bot, msg, msg.text.strip())
     except RuntimeError as exc:  # the AI did not answer
         await msg.reply_text(f"❌ {exc}")
+
+
+async def on_voice(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """A voice message is turned into text and then handled exactly like a typed one."""
+    agent = _agent(context)
+    msg = update.effective_message
+    # check first: there is no point in downloading and transcribing a voice note nobody waits for
+    if not _is_owner(agent, update) or not await _expects_input(agent, context.bot, msg):
+        return
+    media = msg.voice or msg.audio
+    try:
+        await context.bot.send_chat_action(msg.chat_id, "typing", message_thread_id=_thread(msg))
+        data = bytes(await (await media.get_file()).download_as_bytearray())
+        text = await asyncio.to_thread(agent.llm.transcribe, data, media.mime_type or "audio/ogg")
+        if not text or text == "[нерозбірливо]":
+            await msg.reply_text("🎙 Не розібрав голосове, спробуйте ще раз або текстом.")
+            return
+        await msg.reply_text(f"🎙 «{text}»")  # show what was heard, so a mistake is visible at once
+        await _handle_owner_text(agent, context.bot, msg, text)
+    except RuntimeError as exc:
+        await msg.reply_text(f"❌ {exc}")
+    except TelegramError as exc:
+        log.error("Voice message: %s", exc)
 
 
 async def _delete_later(context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -666,6 +698,7 @@ def build_app(cfg: Config) -> Application:
     app.add_handler(CommandHandler("stop", cmd_stop))
     app.add_handler(CallbackQueryHandler(on_button))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    app.add_handler(MessageHandler(filters.VOICE | filters.AUDIO, on_voice))
     app.job_queue.run_repeating(scheduled_search, interval=cfg.poll_minutes * 60, first=10)
     app.job_queue.run_repeating(scheduled_cleanup, interval=3600, first=60)  # every hour
     return app

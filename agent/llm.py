@@ -1,6 +1,7 @@
 """The agent's "brain": project summaries, bid drafts and discussion.
 
-Claude is the main model, Google Gemini is the fallback: if one provider fails, the next one answers."""
+Claude is the main model, Google Gemini is the fallback: if one provider fails, the next one answers.
+Voice messages: Whisper locally on your computer, Gemini as the fallback (Claude does not accept audio)."""
 from __future__ import annotations
 
 import glob
@@ -213,7 +214,7 @@ class ClaudeCLI:
 
 
 def make_llm(cfg) -> "LLM":
-    """Claude first (if enabled and installed), Gemini as the fallback."""
+    """Claude first (if enabled and installed), Gemini as the fallback. Whisper for voice, if installed."""
     providers: list[Provider] = []
     if cfg.use_claude:
         exe = find_claude_cli(cfg.claude_cli)
@@ -223,14 +224,23 @@ def make_llm(cfg) -> "LLM":
             log.warning("Claude Code not found: working on Gemini only")
     if cfg.gemini_key:
         providers.append(GeminiProvider(cfg.gemini_key, cfg.gemini_models))
-    return LLM(providers)
+    whisper = None
+    if cfg.voice_engine == "whisper":
+        try:  # faster-whisper is an optional, heavy dependency: the agent works without it
+            from .voice import Whisper
+
+            whisper = Whisper(cfg.whisper_model, cfg.whisper_language)
+        except ImportError:
+            log.warning("faster-whisper is not installed: voice messages go to Gemini")
+    return LLM(providers, whisper)
 
 
 class LLM:
     """Asks the providers in order: if the first one fails, the next one answers."""
 
-    def __init__(self, providers: list[Provider]):
+    def __init__(self, providers: list[Provider], whisper=None):
         self.providers = providers
+        self.whisper = whisper
 
     def _generate(self, system: str, prompt: str, schema, temperature: float = 0.4, fast: bool = False):
         """schema = a pydantic model -> a validated object; schema = None -> plain text."""
@@ -242,6 +252,29 @@ class LLM:
                 log.warning("%s did not answer (%s), trying the next one", provider.name, exc)
                 problems.append(f"{provider.name}: {exc}")
         raise RuntimeError("No AI answered. " + "; ".join(problems) if problems else "No AI is configured")
+
+    def transcribe(self, audio: bytes, mime_type: str = "audio/ogg") -> str:
+        """Voice message -> text in the language it was spoken. Whisper first, then Gemini."""
+        if self.whisper:
+            try:
+                text = self.whisper.transcribe(audio)
+                log.info("Voice (Whisper): %s", text)
+                return text
+            except Exception as exc:  # noqa: BLE001
+                log.warning("Whisper failed (%s), trying Gemini", exc)
+        gemini = next((p for p in self.providers if isinstance(p, GeminiProvider)), None)
+        if gemini is None:
+            raise RuntimeError("Голосові не розпізнати: немає ні Whisper, ні ключа Gemini.")
+        parts = [  # Gemini takes the audio itself as part of the prompt
+            types.Part.from_bytes(data=audio, mime_type=mime_type),
+            "Transcribe this voice message verbatim. The speaker is a Ukrainian freelancer: he speaks "
+            "Ukrainian, sometimes Russian or English, and uses programming and trading terms. "
+            "Keep the original language, do not translate. Output only the transcript. "
+            "If the audio is silent or unintelligible, output exactly: [нерозбірливо]",
+        ]
+        text = gemini.generate("You transcribe voice messages.", parts, None, 0, True)
+        log.info("Voice (Gemini): %s", text)
+        return text
 
     def summarize(self, projects: list[Project]) -> dict[int, Summary]:
         """One request for many projects at once, to save the free quota."""

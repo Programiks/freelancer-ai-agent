@@ -46,6 +46,10 @@ class Config:
     claude_cli: str = field(default_factory=lambda: _str("CLAUDE_CLI"))  # empty = find it automatically
     claude_model: str = field(default_factory=lambda: _str("CLAUDE_MODEL", "opus"))  # summaries and drafts
     claude_fast_model: str = field(default_factory=lambda: _str("CLAUDE_FAST_MODEL", "sonnet"))  # discussion
+    # Voice messages: whisper = locally on your computer (free, nothing leaves it), gemini = through Gemini
+    voice_engine: str = field(default_factory=lambda: _str("VOICE_ENGINE", "whisper").lower())
+    whisper_model: str = field(default_factory=lambda: _str("WHISPER_MODEL", "large-v3-turbo"))
+    whisper_language: str = field(default_factory=lambda: _str("WHISPER_LANGUAGE", "uk"))  # empty = detect
     poll_minutes: int = field(default_factory=lambda: _int("POLL_MINUTES", 15))
     max_per_run: int = field(default_factory=lambda: _int("MAX_PER_RUN", 15))
     first_run_hours: float = field(default_factory=lambda: _float("FIRST_RUN_HOURS", 24))
